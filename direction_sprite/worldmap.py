@@ -1,0 +1,680 @@
+"""An RPG map: ground tiles, placed props, and collision."""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from PIL import Image
+
+from direction_sprite.config import APP_DIR
+from direction_sprite.structure import (
+    BLOCK_ALL,
+    BLOCK_BASE,
+    BLOCK_NONE,
+    mode_for_mask,
+    resolve_blocked,
+)
+from direction_sprite.tileset import TILE_COUNT, repair_tiles, tile_index
+
+MAPS_DIR = APP_DIR / "maps"
+TILE_SIZE = 48
+DEFAULT_WIDTH = 32
+DEFAULT_HEIGHT = 24
+_INVALID = set('\\/:*?"<>|')
+
+
+@dataclass
+class TerrainSet:
+    name: str
+    tiles: list[Image.Image]
+    source: str = ""
+
+
+@dataclass
+class PropSet:
+    name: str
+    frames: list[Image.Image]
+    width_tiles: int
+    height_tiles: int
+    fps: int
+    block_mode: str
+    source: str = ""
+    blocked: list[bool] = field(default_factory=list)
+
+    def mask(self) -> list[bool]:
+        return resolve_blocked(self.width_tiles, self.height_tiles, self.block_mode, self.blocked)
+
+
+@dataclass
+class PlacedProp:
+    prop_id: int
+    x: int
+    y: int
+
+
+@dataclass
+class GameMap:
+    name: str
+    width: int
+    height: int
+    tile_size: int = TILE_SIZE
+    corners: list[int] = field(default_factory=list)
+    collision: list[int] = field(default_factory=list)
+    objects: list[int] = field(default_factory=list)
+    start_x: int = 0
+    start_y: int = 0
+    terrains: list[TerrainSet] = field(default_factory=list)
+    props: list[PropSet] = field(default_factory=list)
+    placements: list[PlacedProp] = field(default_factory=list)
+    _stamps: list[int] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self._fit_arrays()
+
+    def add_terrain(
+        self,
+        tiles: list[Image.Image],
+        name: str,
+        *,
+        source: str = "",
+        reuse: bool = False,
+    ) -> int:
+        """Return the 1-based terrain id.
+
+        A saved tileset that is already on the map is selected again.
+        Pictures already used by painted cells stay as they are.
+        """
+        if len(tiles) != TILE_COUNT:
+            raise ValueError("바닥 타일 16장이 필요합니다.")
+        label = name.strip() or f"지형 {len(self.terrains) + 1}"
+        key = source.strip()
+        if reuse and key:
+            for index, terrain in enumerate(self.terrains):
+                if terrain.source == key:
+                    return index + 1
+        copies = repair_tiles(tiles)
+        self.terrains.append(TerrainSet(label, copies, key))
+        return len(self.terrains)
+
+    def add_prop(
+        self,
+        frames: list[Image.Image],
+        name: str,
+        *,
+        width_tiles: int,
+        height_tiles: int,
+        fps: int,
+        block_mode: str,
+        source: str = "",
+        reuse: bool = False,
+        blocked: list[bool] | None = None,
+    ) -> int:
+        """Return the 1-based prop id. A prop already on the map is selected again."""
+        if not frames:
+            raise ValueError("구조물 그림이 없습니다.")
+        label = name.strip() or f"구조물 {len(self.props) + 1}"
+        key = source.strip()
+        if reuse and key:
+            for index, prop in enumerate(self.props):
+                if prop.source == key:
+                    return index + 1
+        width = max(1, int(width_tiles))
+        height = max(1, int(height_tiles))
+        mode = block_mode if block_mode in {BLOCK_BASE, BLOCK_ALL, BLOCK_NONE, "custom"} else BLOCK_BASE
+        mask = resolve_blocked(width, height, mode, blocked)
+        self.props.append(
+            PropSet(
+                label,
+                [frame.copy() for frame in frames],
+                width,
+                height,
+                min(8, max(2, int(fps))),
+                mode_for_mask(width, height, mask),
+                key,
+                mask,
+            )
+        )
+        return len(self.props)
+
+    def remove_terrain(self, terrain_id: int) -> None:
+        """Drop one loaded tileset and the ground painted with it."""
+        index = terrain_id - 1
+        if index < 0 or index >= len(self.terrains):
+            return
+        del self.terrains[index]
+        for corner, value in enumerate(self.corners):
+            if value == terrain_id:
+                self.corners[corner] = 0
+            elif value > terrain_id:
+                self.corners[corner] = value - 1
+        self.restamp()
+
+    def remove_prop(self, prop_id: int) -> None:
+        """Drop one loaded structure and every copy placed on the map."""
+        index = prop_id - 1
+        if index < 0 or index >= len(self.props):
+            return
+        del self.props[index]
+        kept: list[PlacedProp] = []
+        for placed in self.placements:
+            if placed.prop_id == prop_id:
+                continue
+            if placed.prop_id > prop_id:
+                placed.prop_id -= 1
+            kept.append(placed)
+        self.placements = kept
+        self.rebuild_objects()
+
+    def clear_loaded(self) -> None:
+        """Remove every loaded tileset and structure, and what they painted or placed."""
+        self.terrains.clear()
+        self.props.clear()
+        self.placements.clear()
+        self.corners = [0] * ((self.width + 1) * (self.height + 1))
+        self.objects = [-1] * (self.width * self.height)
+        self.restamp()
+
+    def place_prop(self, x: int, y: int, prop_id: int) -> bool:
+        """Stand the prop on this cell.
+
+        A passable cell may overlap another prop. Two blocked cells may not share a tile.
+        """
+        prop = self._prop(prop_id)
+        if prop is None:
+            return False
+        cells = self.footprint_cells(x, y, prop.width_tiles, prop.height_tiles)
+        if not cells or self._blocked_conflict(cells, prop.mask()):
+            return False
+        self.placements.append(PlacedProp(prop_id, x, y))
+        self._stamp_objects()
+        return True
+
+    def erase_prop(self, x: int, y: int) -> None:
+        instance = self.prop_instance_at(x, y)
+        if instance < 0:
+            return
+        del self.placements[instance]
+        self.rebuild_objects()
+
+    def prop_instance_at(self, x: int, y: int) -> int:
+        """The prop to grab: a blocked part in front, otherwise the front-most picture."""
+        if not self._in_cells(x, y):
+            return -1
+        occupants = self._occupants(x, y)
+        if not occupants:
+            return -1
+        blocking = [instance for instance, blocks in occupants if blocks]
+        chosen = blocking or [instance for instance, _blocks in occupants]
+        return max(chosen, key=lambda instance: (self.placements[instance].y, instance))
+
+    def can_move_prop(self, instance: int, new_x: int, new_y: int) -> bool:
+        if instance < 0 or instance >= len(self.placements):
+            return False
+        placed = self.placements[instance]
+        prop = self._prop(placed.prop_id)
+        if prop is None:
+            return False
+        cells = self.footprint_cells(new_x, new_y, prop.width_tiles, prop.height_tiles)
+        return bool(cells) and not self._blocked_conflict(cells, prop.mask(), ignore=instance)
+
+    def move_prop(self, instance: int, new_x: int, new_y: int) -> bool:
+        """Move one placed prop so its base stands on the new cell."""
+        if not self.can_move_prop(instance, new_x, new_y):
+            return False
+        placed = self.placements[instance]
+        if (placed.x, placed.y) == (new_x, new_y):
+            return True
+        placed.x = new_x
+        placed.y = new_y
+        self.rebuild_objects()
+        return True
+
+    def footprint_cells(self, anchor_x: int, anchor_y: int, width: int, height: int) -> list[tuple[int, int]]:
+        left = anchor_x - (width - 1) // 2
+        top = anchor_y - (height - 1)
+        return [(left + dx, top + dy) for dy in range(height) for dx in range(width)]
+
+    def rebuild_objects(self) -> None:
+        kept: list[PlacedProp] = []
+        for placed in self.placements:
+            prop = self._prop(placed.prop_id)
+            if prop is None:
+                continue
+            cells = self.footprint_cells(placed.x, placed.y, prop.width_tiles, prop.height_tiles)
+            if not cells or any(not self._in_cells(cx, cy) for cx, cy in cells):
+                continue
+            kept.append(placed)
+        self.placements = kept
+        self._stamp_objects()
+
+    def _occupants(self, x: int, y: int) -> list[tuple[int, bool]]:
+        found: list[tuple[int, bool]] = []
+        for instance, placed in enumerate(self.placements):
+            prop = self._prop(placed.prop_id)
+            if prop is None:
+                continue
+            cells = self.footprint_cells(placed.x, placed.y, prop.width_tiles, prop.height_tiles)
+            mask = prop.mask()
+            for index, (cell_x, cell_y) in enumerate(cells):
+                if cell_x == x and cell_y == y:
+                    found.append((instance, bool(mask[index]) if index < len(mask) else False))
+                    break
+        return found
+
+    def _blocked_conflict(
+        self,
+        cells: list[tuple[int, int]],
+        mask: list[bool],
+        *,
+        ignore: int = -1,
+    ) -> bool:
+        for index, (cell_x, cell_y) in enumerate(cells):
+            if not self._in_cells(cell_x, cell_y):
+                return True
+            if index >= len(mask) or not mask[index]:
+                continue
+            for other, blocks in self._occupants(cell_x, cell_y):
+                if other != ignore and blocks:
+                    return True
+        return False
+
+    def _stamp_objects(self) -> None:
+        self.objects = [-1] * (self.width * self.height)
+        for instance, placed in enumerate(self.placements):
+            prop = self._prop(placed.prop_id)
+            if prop is None:
+                continue
+            cells = self.footprint_cells(placed.x, placed.y, prop.width_tiles, prop.height_tiles)
+            mask = prop.mask()
+            for index, (cell_x, cell_y) in enumerate(cells):
+                if not self._in_cells(cell_x, cell_y):
+                    continue
+                slot = self._cell_index(cell_x, cell_y)
+                blocks = index < len(mask) and mask[index]
+                if self.objects[slot] < 0 or blocks:
+                    self.objects[slot] = instance
+
+    def paint_terrain(self, x: int, y: int, terrain_id: int) -> None:
+        if not self._in_cells(x, y):
+            return
+        if terrain_id < 0 or terrain_id > len(self.terrains):
+            return
+        for dy in (0, 1):
+            for dx in (0, 1):
+                self.corners[self._corner_index(x + dx, y + dy)] = terrain_id
+        self._refresh_around(x, y)
+
+    def resize(self, width: int, height: int) -> None:
+        width = max(1, width)
+        height = max(1, height)
+        old_corners = self.corners
+        old_collision = self.collision
+        old_objects = self.objects
+        old_width, old_height = self.width, self.height
+        self.width = width
+        self.height = height
+        self.corners = [0] * ((width + 1) * (height + 1))
+        self.collision = [1] * (width * height)
+        self.objects = [-1] * (width * height)
+        for y in range(min(old_height, height) + 1):
+            for x in range(min(old_width, width) + 1):
+                self.corners[y * (width + 1) + x] = old_corners[y * (old_width + 1) + x]
+        for y in range(min(old_height, height)):
+            for x in range(min(old_width, width)):
+                self.collision[y * width + x] = old_collision[y * old_width + x]
+                self.objects[y * width + x] = old_objects[y * old_width + x]
+        self.start_x = min(self.start_x, width - 1)
+        self.start_y = min(self.start_y, height - 1)
+        self.rebuild_objects()
+        self.restamp()
+
+    def cell_layers(self, x: int, y: int) -> list[tuple[int, int]]:
+        """Bottom-to-top (terrain index, tile index). Higher terrain shows through transparency."""
+        if not self._in_cells(x, y):
+            return []
+        ids = (
+            self.corners[self._corner_index(x, y)],
+            self.corners[self._corner_index(x + 1, y)],
+            self.corners[self._corner_index(x, y + 1)],
+            self.corners[self._corner_index(x + 1, y + 1)],
+        )
+        present = sorted({value for value in ids if value > 0})
+        layers: list[tuple[int, int]] = []
+        for position, terrain_id in enumerate(present):
+            if position == 0:
+                bits = tuple(value >= terrain_id for value in ids)
+            else:
+                bits = tuple(value == terrain_id for value in ids)
+            if not any(bits):
+                continue
+            layers.append((terrain_id - 1, tile_index(*bits)))
+        return layers
+
+    def set_blocked(self, x: int, y: int, blocked: bool) -> None:
+        if not self._in_cells(x, y):
+            return
+        self.collision[y * self.width + x] = 1 if blocked else 0
+
+    def set_start(self, x: int, y: int) -> None:
+        if self._in_cells(x, y):
+            self.start_x = x
+            self.start_y = y
+
+    def blocks_point(self, x: float, y: float) -> bool:
+        cell_x = math.floor(x / self.tile_size)
+        cell_y = math.floor(y / self.tile_size)
+        if not self._in_cells(cell_x, cell_y):
+            return True
+        if self.collision[cell_y * self.width + cell_x] == 1:
+            return True
+        return self.prop_blocks(cell_x, cell_y)
+
+    def prop_blocks(self, cell_x: int, cell_y: int) -> bool:
+        if not self._in_cells(cell_x, cell_y):
+            return False
+        return any(blocks for _instance, blocks in self._occupants(cell_x, cell_y))
+
+    def set_prop_mask(self, prop_id: int, blocked: list[bool]) -> None:
+        prop = self._prop(prop_id)
+        if prop is None or len(blocked) != prop.width_tiles * prop.height_tiles:
+            return
+        prop.blocked = [bool(cell) for cell in blocked]
+        prop.block_mode = mode_for_mask(prop.width_tiles, prop.height_tiles, prop.blocked)
+
+    def can_stand(self, x: float, y: float) -> bool:
+        radius = self.tile_size * 0.22
+        samples = ((0, 0), (radius, 0), (-radius, 0), (0, radius), (0, -radius))
+        return all(not self.blocks_point(x + dx, y + dy) for dx, dy in samples)
+
+    def spawn_pixel(self) -> tuple[float, float]:
+        for cell_x, cell_y in self._spawn_cells():
+            x = (cell_x + 0.5) * self.tile_size
+            y = (cell_y + 0.5) * self.tile_size
+            if self.can_stand(x, y):
+                return x, y
+        cell_x, cell_y = self._spawn_cells()[0]
+        return (cell_x + 0.5) * self.tile_size, (cell_y + 0.5) * self.tile_size
+
+    def restamp(self) -> None:
+        self._stamps = [self._stamp(x, y) for y in range(self.height) for x in range(self.width)]
+
+    def _spawn_cells(self) -> list[tuple[int, int]]:
+        found: list[tuple[int, int, int]] = []
+        for y in range(self.height):
+            for x in range(self.width):
+                if self.collision[y * self.width + x] == 0:
+                    distance = abs(x - self.start_x) + abs(y - self.start_y)
+                    found.append((distance, y, x))
+        if not found:
+            return [(self.start_x, self.start_y)]
+        found.sort()
+        return [(x, y) for _distance, y, x in found]
+
+    def _refresh_around(self, x: int, y: int) -> None:
+        for cy in range(y - 1, y + 2):
+            for cx in range(x - 1, x + 2):
+                if not self._in_cells(cx, cy):
+                    continue
+                index = cy * self.width + cx
+                stamp = self._stamp(cx, cy)
+                if stamp == self._stamps[index]:
+                    continue
+                self._stamps[index] = stamp
+                self.collision[index] = 0 if stamp else 1
+
+    def _stamp(self, x: int, y: int) -> int:
+        values = (
+            self.corners[self._corner_index(x, y)],
+            self.corners[self._corner_index(x + 1, y)],
+            self.corners[self._corner_index(x, y + 1)],
+            self.corners[self._corner_index(x + 1, y + 1)],
+        )
+        if not any(values):
+            return 0
+        return values[0] | (values[1] << 8) | (values[2] << 16) | (values[3] << 24)
+
+    def _fit_arrays(self) -> None:
+        corner_count = (self.width + 1) * (self.height + 1)
+        cell_count = self.width * self.height
+        if len(self.corners) != corner_count:
+            self.corners = [0] * corner_count
+        if len(self.collision) != cell_count:
+            self.collision = [1] * cell_count
+        if len(self.objects) != cell_count:
+            self.objects = [-1] * cell_count
+        if len(self._stamps) != cell_count:
+            self.restamp()
+
+    def _prop(self, prop_id: int) -> PropSet | None:
+        index = prop_id - 1
+        if index < 0 or index >= len(self.props):
+            return None
+        return self.props[index]
+
+    def _cell_index(self, x: int, y: int) -> int:
+        return y * self.width + x
+
+    def _corner_index(self, x: int, y: int) -> int:
+        return y * (self.width + 1) + x
+
+    def _in_cells(self, x: int, y: int) -> bool:
+        return 0 <= x < self.width and 0 <= y < self.height
+
+
+def new_map(
+    tiles: list[Image.Image],
+    *,
+    name: str = "",
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    filled_material: str = "",
+) -> GameMap:
+    game_map = GameMap(
+        name=name,
+        width=width,
+        height=height,
+        start_x=width // 2,
+        start_y=height // 2,
+    )
+    game_map.add_terrain(tiles, filled_material)
+    return game_map
+
+
+def save_map(game_map: GameMap) -> Path:
+    display_name = game_map.name.strip()
+    if not display_name:
+        raise ValueError("맵 이름을 입력하세요.")
+    if not game_map.terrains:
+        raise ValueError("저장할 바닥 타일이 없습니다.")
+    folder = _folder_for(display_name) or (maps_dir() / _safe_folder(display_name))
+    _require_inside(folder)
+    if folder.exists():
+        shutil.rmtree(folder)
+    terrains_payload: list[dict[str, object]] = []
+    for terrain_index, terrain in enumerate(game_map.terrains):
+        tile_dir = folder / "terrains" / str(terrain_index)
+        tile_dir.mkdir(parents=True)
+        names: list[str] = []
+        for tile_index, image in enumerate(terrain.tiles):
+            filename = f"tile_{tile_index:02d}.png"
+            image.save(tile_dir / filename, format="PNG")
+            names.append(filename)
+        terrains_payload.append(
+            {"name": terrain.name, "tiles": names, "source": terrain.source}
+        )
+    props_payload: list[dict[str, object]] = []
+    for prop_index, prop in enumerate(game_map.props):
+        frame_dir = folder / "props" / str(prop_index)
+        frame_dir.mkdir(parents=True)
+        names: list[str] = []
+        for frame_index, image in enumerate(prop.frames):
+            filename = f"frame_{frame_index:02d}.png"
+            image.save(frame_dir / filename, format="PNG")
+            names.append(filename)
+        props_payload.append(
+            {
+                "name": prop.name,
+                "source": prop.source,
+                "width_tiles": prop.width_tiles,
+                "height_tiles": prop.height_tiles,
+                "fps": prop.fps,
+                "block_mode": prop.block_mode,
+                "blocked": [1 if cell else 0 for cell in prop.mask()],
+                "frames": names,
+            }
+        )
+    payload = {
+        "name": display_name,
+        "tile_size": game_map.tile_size,
+        "width": game_map.width,
+        "height": game_map.height,
+        "corners": game_map.corners,
+        "objects": game_map.objects,
+        "collision": game_map.collision,
+        "start": {"x": game_map.start_x, "y": game_map.start_y},
+        "terrains": terrains_payload,
+        "props": props_payload,
+        "placements": [
+            {"prop": placed.prop_id, "x": placed.x, "y": placed.y}
+            for placed in game_map.placements
+        ],
+    }
+    (folder / "map.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return folder
+
+
+def load_map(name: str) -> GameMap:
+    folder = _folder_for(name.strip())
+    if folder is None:
+        raise ValueError("저장한 맵을 찾지 못했습니다.")
+    return _read_map(folder)
+
+
+def list_maps() -> list[str]:
+    root = maps_dir()
+    names: list[tuple[float, str]] = []
+    for folder in root.iterdir():
+        path = folder / "map.json"
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            names.append((folder.stat().st_mtime, str(data.get("name") or folder.name)))
+        except (OSError, json.JSONDecodeError):
+            continue
+    names.sort(key=lambda item: item[0], reverse=True)
+    return [name for _mtime, name in names]
+
+
+def map_exists(name: str) -> bool:
+    return _folder_for(name.strip()) is not None
+
+
+def maps_dir() -> Path:
+    MAPS_DIR.mkdir(parents=True, exist_ok=True)
+    return MAPS_DIR
+
+
+def _read_map(folder: Path) -> GameMap:
+    data = json.loads((folder / "map.json").read_text(encoding="utf-8"))
+    start = data.get("start") or {}
+    game_map = GameMap(
+        name=str(data.get("name") or folder.name),
+        width=int(data["width"]),
+        height=int(data["height"]),
+        tile_size=int(data.get("tile_size") or TILE_SIZE),
+        corners=[int(value) for value in data.get("corners") or []],
+        collision=[int(value) for value in data.get("collision") or []],
+        objects=[int(value) for value in data.get("objects") or []],
+        start_x=int(start.get("x") or 0),
+        start_y=int(start.get("y") or 0),
+    )
+    terrains = data.get("terrains")
+    if isinstance(terrains, list) and terrains:
+        for terrain_index, item in enumerate(terrains):
+            tiles = [
+                _load_rgba(folder / "terrains" / str(terrain_index) / str(filename))
+                for filename in item.get("tiles") or []
+            ]
+            game_map.add_terrain(
+                tiles,
+                str(item.get("name") or ""),
+                source=str(item.get("source") or ""),
+            )
+    else:
+        tiles = [
+            _load_rgba(folder / "tiles" / str(filename))
+            for filename in data.get("tiles") or []
+        ]
+        game_map.add_terrain(tiles, str(data.get("filled_material") or "바닥"))
+    for item in data.get("props") or []:
+        if not isinstance(item, dict):
+            continue
+        frames = [
+            _load_rgba(folder / "props" / str(len(game_map.props)) / str(filename))
+            for filename in item.get("frames") or []
+        ]
+        if not frames:
+            continue
+        game_map.add_prop(
+            frames,
+            str(item.get("name") or ""),
+            width_tiles=int(item.get("width_tiles") or 1),
+            height_tiles=int(item.get("height_tiles") or 1),
+            fps=int(item.get("fps") or 4),
+            block_mode=str(item.get("block_mode") or BLOCK_BASE),
+            source=str(item.get("source") or ""),
+            blocked=[bool(cell) for cell in item.get("blocked") or []] or None,
+        )
+    game_map.placements = [
+        PlacedProp(int(item.get("prop") or 0), int(item.get("x") or 0), int(item.get("y") or 0))
+        for item in data.get("placements") or []
+        if isinstance(item, dict)
+    ]
+    game_map.rebuild_objects()
+    game_map.restamp()
+    return game_map
+
+
+def _load_rgba(path: Path) -> Image.Image:
+    with Image.open(path) as source:
+        image = source.convert("RGBA")
+        image.load()
+        return image
+
+
+def _folder_for(name: str) -> Path | None:
+    target = name.strip()
+    if not target:
+        return None
+    root = maps_dir()
+    for folder in root.iterdir():
+        path = folder / "map.json"
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if str(data.get("name") or "").strip() == target:
+            return folder
+    return None
+
+
+def _safe_folder(name: str) -> str:
+    cleaned = "".join(char for char in name.strip() if char not in _INVALID and ord(char) >= 32)
+    cleaned = cleaned.strip().rstrip(".")
+    if cleaned in {"", ".", ".."}:
+        raise ValueError("파일 이름으로 쓸 수 없는 문자만 있습니다. 다른 이름을 입력하세요.")
+    return cleaned[:80]
+
+
+def _require_inside(folder: Path) -> None:
+    root = maps_dir().resolve()
+    resolved = folder.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ValueError("맵 폴더 위치가 올바르지 않습니다.")

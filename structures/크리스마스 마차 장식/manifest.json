@@ -1,0 +1,31 @@
+{
+  "name": "크리스마스 마차 장식",
+  "subject": "크리스마스 마차 장식",
+  "motion": "마차에 달긴 장식이 반짝인다.",
+  "width_tiles": 4,
+  "height_tiles": 3,
+  "frames": 4,
+  "fps": 2,
+  "block_mode": "custom",
+  "blocked": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    0
+  ],
+  "style": "부드러운 탑다운 게임 일러스트. 조명은 위에서 고르게 비추고 그림자는 짧다.",
+  "files": [
+    "frame_00.png",
+    "frame_01.png",
+    "frame_02.png",
+    "frame_03.png"
+  ]
+}

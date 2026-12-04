@@ -1,0 +1,32 @@
+{
+  "name": "쿠키 집",
+  "subject": "쿠기로 만들어진 집",
+  "motion": "움직임 없음.",
+  "width_tiles": 4,
+  "height_tiles": 4,
+  "frames": 1,
+  "fps": 4,
+  "block_mode": "custom",
+  "blocked": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "style": "부드러운 탑다운 게임 일러스트. 조명은 위에서 고르게 비추고 그림자는 짧다.",
+  "files": [
+    "frame_00.png"
+  ]
+}

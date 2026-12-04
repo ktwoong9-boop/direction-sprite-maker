@@ -1,0 +1,28 @@
+{
+  "name": "눈",
+  "filled_material": "눈",
+  "empty_mode": "transparent",
+  "empty_material": "",
+  "cliff": 0.09,
+  "roughness": 0.3,
+  "connection": 0.5,
+  "style": "",
+  "tiles": [
+    "tile_00.png",
+    "tile_01.png",
+    "tile_02.png",
+    "tile_03.png",
+    "tile_04.png",
+    "tile_05.png",
+    "tile_06.png",
+    "tile_07.png",
+    "tile_08.png",
+    "tile_09.png",
+    "tile_10.png",
+    "tile_11.png",
+    "tile_12.png",
+    "tile_13.png",
+    "tile_14.png",
+    "tile_15.png"
+  ]
+}

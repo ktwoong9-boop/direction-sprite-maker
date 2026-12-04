@@ -1,0 +1,113 @@
+{
+  "name": "우형",
+  "count": 8,
+  "camera": "side",
+  "labels": {
+    "NW": "북서",
+    "N": "북",
+    "NE": "북동",
+    "W": "서",
+    "E": "동",
+    "SW": "남서",
+    "S": "남",
+    "SE": "남동"
+  },
+  "idle": {
+    "NW": "idle/NW.png",
+    "N": "idle/N.png",
+    "NE": "idle/NE.png",
+    "W": "idle/W.png",
+    "E": "idle/E.png",
+    "SW": "idle/SW.png",
+    "S": "idle/S.png",
+    "SE": "idle/SE.png"
+  },
+  "walk": {
+    "NW": [
+      "walk/NW_01.png",
+      "walk/NW_02.png",
+      "walk/NW_03.png",
+      "walk/NW_04.png"
+    ],
+    "N": [
+      "walk/N_01.png",
+      "walk/N_02.png",
+      "walk/N_03.png",
+      "walk/N_04.png"
+    ],
+    "NE": [
+      "walk/NE_01.png",
+      "walk/NE_02.png",
+      "walk/NE_03.png",
+      "walk/NE_04.png"
+    ],
+    "W": [
+      "walk/W_01.png",
+      "walk/W_02.png",
+      "walk/W_03.png",
+      "walk/W_04.png"
+    ],
+    "E": [
+      "walk/E_01.png",
+      "walk/E_02.png",
+      "walk/E_03.png",
+      "walk/E_04.png"
+    ],
+    "SW": [
+      "walk/SW_01.png",
+      "walk/SW_02.png",
+      "walk/SW_03.png",
+      "walk/SW_04.png"
+    ],
+    "S": [
+      "walk/S_01.png",
+      "walk/S_02.png",
+      "walk/S_03.png",
+      "walk/S_04.png"
+    ],
+    "SE": [
+      "walk/SE_01.png",
+      "walk/SE_02.png",
+      "walk/SE_03.png",
+      "walk/SE_04.png"
+    ]
+  },
+  "actions": {
+    "wave": {
+      "label": "인사",
+      "frames": [
+        "actions/wave_01.png",
+        "actions/wave_02.png",
+        "actions/wave_03.png",
+        "actions/wave_04.png"
+      ]
+    },
+    "laugh": {
+      "label": "크게 웃기",
+      "frames": [
+        "actions/laugh_01.png",
+        "actions/laugh_02.png",
+        "actions/laugh_03.png",
+        "actions/laugh_04.png"
+      ]
+    },
+    "sad": {
+      "label": "슬퍼하기",
+      "frames": [
+        "actions/sad_01.png",
+        "actions/sad_02.png",
+        "actions/sad_03.png",
+        "actions/sad_04.png"
+      ]
+    },
+    "dance": {
+      "label": "춤추기",
+      "frames": [
+        "actions/dance_01.png",
+        "actions/dance_02.png",
+        "actions/dance_03.png",
+        "actions/dance_04.png"
+      ]
+    }
+  }
+}

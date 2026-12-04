@@ -1,0 +1,28 @@
+{
+  "name": "풀밭",
+  "filled_material": "짧은 풀과 작은 흰 꽃이 있는 풀밭",
+  "empty_mode": "transparent",
+  "empty_material": "",
+  "cliff": 0.12,
+  "roughness": 0.3,
+  "connection": 0.5,
+  "style": "부드러운 탑다운 게임 일러스트. 조명은 위에서 고르게 비추고 그림자는 짧다.",
+  "tiles": [
+    "tile_00.png",
+    "tile_01.png",
+    "tile_02.png",
+    "tile_03.png",
+    "tile_04.png",
+    "tile_05.png",
+    "tile_06.png",
+    "tile_07.png",
+    "tile_08.png",
+    "tile_09.png",
+    "tile_10.png",
+    "tile_11.png",
+    "tile_12.png",
+    "tile_13.png",
+    "tile_14.png",
+    "tile_15.png"
+  ]
+}

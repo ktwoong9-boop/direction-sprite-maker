@@ -1,0 +1,27 @@
+{
+  "name": "장식이 달린 크리스마스 트리",
+  "subject": "장식이 달린 크리스마스 트리",
+  "motion": "장식이 번갈아 빛난다.",
+  "width_tiles": 2,
+  "height_tiles": 4,
+  "frames": 4,
+  "fps": 4,
+  "block_mode": "base",
+  "blocked": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1
+  ],
+  "style": "부드러운 탑다운 게임 일러스트. 조명은 위에서 고르게 비추고 그림자는 짧다.",
+  "files": [
+    "frame_00.png",
+    "frame_01.png",
+    "frame_02.png",
+    "frame_03.png"
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "name": "크리스마스 장식이 있는 눈 덮힌 오두막집",
+  "subject": "크리스마스 장식이 있는 눈 덮힌 오두막집",
+  "motion": "",
+  "width_tiles": 4,
+  "height_tiles": 5,
+  "frames": 2,
+  "fps": 2,
+  "block_mode": "custom",
+  "blocked": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    0,
+    0,
+    1,
+    1,
+    0,
+    0,
+    1,
+    1,
+    0
+  ],
+  "style": "부드러운 탑다운 게임 일러스트. 조명은 위에서 고르게 비추고 그림자는 짧다.",
+  "picture_scale": 1.91,
+  "files": [
+    "frame_00.png",
+    "frame_01.png"
+  ],
+  "source_files": [
+    "source_00.png",
+    "source_01.png"
+  ]
+}
