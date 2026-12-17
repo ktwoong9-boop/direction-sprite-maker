@@ -41,6 +41,7 @@ except ImportError:  # pragma: no cover - optional at runtime on some installs
 
 CHUNK = 8
 NPC_AI_MARGIN = 3.0  # tiles beyond view before AI pauses
+TRANSFER_COOLDOWN = 0.75  # seconds before another map hop is allowed
 RUN_SPEED = 1.8
 DOUBLE_TAP_SECONDS = 0.3
 JUMP_SECONDS = 0.62
@@ -146,6 +147,9 @@ class GameCanvas(QWidget):
         self._speed = 110.0
         self._last = time.perf_counter()
         self._transfer_lock = False
+        self._transfer_ready_at = 0.0
+        self._pending_transfer: tuple[str, int, int, str] | None = None
+        self._baked: dict[str, _MapCache] = {}
         self._on_map_changed = None
         self._timer = QTimer(self)
         self._timer.setInterval(16)
@@ -154,6 +158,7 @@ class GameCanvas(QWidget):
     def set_world(self, world: WorldData, *, world_name: str) -> None:
         self._world = world
         self._world_name = world_name
+        self._baked.clear()
         if not world.main_map.strip():
             raise ValueError("메인 맵을 지정하세요.")
         self.enter_map(world.main_map.strip())
@@ -189,9 +194,28 @@ class GameCanvas(QWidget):
         cell_y: int | None = None,
         facing: str | None = None,
     ) -> None:
-        game_map = load_map(map_name)
+        # Pause the game loop while baking so a long load cannot re-enter mid-hop.
+        timer_was_active = self._timer.isActive()
+        self._timer.stop()
+        try:
+            cache = self._baked.get(map_name)
+            if cache is None:
+                game_map = load_map(map_name)
+                cache = _bake_map(game_map)
+                self._baked[map_name] = cache
+            game_map = cache.game_map
+        except (OSError, ValueError, MemoryError, RuntimeError) as exc:
+            QMessageBox.warning(self, "맵 이동", f"'{map_name}' 맵을 열지 못했습니다.\n{exc}")
+            self._transfer_lock = True
+            self._transfer_ready_at = time.perf_counter() + TRANSFER_COOLDOWN
+            self._pending_transfer = None
+            if timer_was_active:
+                self._last = time.perf_counter()
+                self._timer.start()
+            return
+
         self._map_name = map_name
-        self._cache = _bake_map(game_map)
+        self._cache = cache
         self._talk = None
         self._talk_hint = ""
         self._prop_time = 0.0
@@ -226,11 +250,45 @@ class GameCanvas(QWidget):
         self._jump_time = None
         self._combat_kind = None
         self._combat_time = None
+        self._pending_transfer = None
+        # Stay locked on the arrival portal until the player walks off it,
+        # and keep a short cooldown so mutual portals cannot ping-pong.
         self._transfer_lock = True
+        self._transfer_ready_at = time.perf_counter() + TRANSFER_COOLDOWN
         self._separate_overlaps()
         if self._on_map_changed is not None:
-            self._on_map_changed(map_name)
+            try:
+                self._on_map_changed(map_name)
+            except Exception:
+                pass
         self.update()
+        if timer_was_active:
+            self._last = time.perf_counter()
+            self._timer.start()
+        # Warm one linked map at a time so the return hop stays instant
+        # without freezing the UI for every destination at once.
+        QTimer.singleShot(80, self._preload_next_linked_map)
+
+    def _preload_next_linked_map(self) -> None:
+        world = self._world
+        if world is None or not self._map_name:
+            return
+        for transfer in world.transfers:
+            candidates = []
+            if transfer.from_map == self._map_name and transfer.to_map.strip():
+                candidates.append(transfer.to_map.strip())
+            if transfer.to_map == self._map_name and transfer.from_map.strip():
+                candidates.append(transfer.from_map.strip())
+            for name in candidates:
+                if name in self._baked:
+                    continue
+                try:
+                    game_map = load_map(name)
+                    self._baked[name] = _bake_map(game_map)
+                except (OSError, ValueError, MemoryError, RuntimeError):
+                    continue
+                QTimer.singleShot(80, self._preload_next_linked_map)
+                return
 
     def current_map_name(self) -> str:
         return self._map_name
@@ -502,6 +560,10 @@ class GameCanvas(QWidget):
             self._jump_time += dt
             if self._jump_time >= JUMP_SECONDS:
                 self._jump_time = None
+        if self._pending_transfer is not None:
+            self._prop_time += dt
+            self.update()
+            return
         if moving:
             self._emote = None
             facing = facing_code(vx, vy, self._count)
@@ -510,11 +572,19 @@ class GameCanvas(QWidget):
             speed = self._speed * (RUN_SPEED if self._running else 1.0)
             self._move(vx * speed * dt, vy * speed * dt)
             self._travel += speed * dt
+            self._maybe_release_transfer_lock()
             self._check_transfer()
         elif self._emote:
             self._emote_time += dt
+            self._maybe_release_transfer_lock()
         else:
             self._maybe_release_transfer_lock()
+        if self._pending_transfer is not None:
+            # Finish this frame on the old map, then hop on the next tick.
+            self._prop_time += dt
+            self.update()
+            QTimer.singleShot(0, self._apply_pending_transfer)
+            return
         self._prop_time += dt
         self._tick_npcs(dt)
         self._update_talk_hint()
@@ -525,21 +595,37 @@ class GameCanvas(QWidget):
         cache = self._cache
         if world is None or cache is None or self._transfer_lock:
             return
+        if time.perf_counter() < self._transfer_ready_at:
+            return
         size = cache.game_map.tile_size
         cell_x = int(self._position.x() // size)
         cell_y = int(self._position.y() // size)
         transfer = world.transfer_at(self._map_name, cell_x, cell_y)
         if transfer is None:
             return
-        self.enter_map(
+        if not transfer.to_map.strip():
+            return
+        # Lock immediately so the same frame / held key cannot queue more hops.
+        self._transfer_lock = True
+        self._pending_transfer = (
             transfer.to_map,
-            cell_x=transfer.to_x,
-            cell_y=transfer.to_y,
-            facing=transfer.facing,
+            transfer.to_x,
+            transfer.to_y,
+            transfer.facing or "S",
         )
+
+    def _apply_pending_transfer(self) -> None:
+        pending = self._pending_transfer
+        self._pending_transfer = None
+        if pending is None:
+            return
+        to_map, to_x, to_y, facing = pending
+        self.enter_map(to_map, cell_x=to_x, cell_y=to_y, facing=facing)
 
     def _maybe_release_transfer_lock(self) -> None:
         if not self._transfer_lock or self._cache is None or self._world is None:
+            return
+        if time.perf_counter() < self._transfer_ready_at:
             return
         size = self._cache.game_map.tile_size
         cell_x = int(self._position.x() // size)
@@ -921,16 +1007,22 @@ class GameWindow(QMainWindow):
         self._current_music = relative
         if self._player is None:
             return
-        if not relative:
-            self._player.stop()
-            return
-        path = resolve_music_path(self._world_name, relative)
-        if path is None:
-            self._player.stop()
-            return
-        self._player.setSource(QUrl.fromLocalFile(str(path)))
-        self._player.setLoops(QMediaPlayer.Loops.Infinite)
-        self._player.play()
+        try:
+            if not relative:
+                self._player.stop()
+                return
+            path = resolve_music_path(self._world_name, relative)
+            if path is None:
+                self._player.stop()
+                return
+            self._player.setSource(QUrl.fromLocalFile(str(path)))
+            loops = getattr(QMediaPlayer, "Loops", None)
+            if loops is not None:
+                self._player.setLoops(loops.Infinite)
+            self._player.play()
+        except Exception:
+            # BGM failure must never take down the game test window.
+            pass
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._player is not None:
@@ -987,13 +1079,11 @@ def _bake_map(game_map: GameMap) -> _MapCache:
     npc_faces: list[QPixmap | None] = []
     npc_content: dict[int, QRectF | None] = {}
     for npc in game_map.npc_defs:
-        draw_w = max(1, int(round(float(npc.picture_width) * size)))
-        draw_h = max(1, int(round(float(npc.picture_height) * size)))
         idle_pix: dict[str, QPixmap] = {}
         sizes: list[tuple[float, float]] = []
         for code, image in npc.idle.items():
             pix = _to_pixmap(image)
-            bounds = _pixmap_opaque_bounds(pix)
+            bounds = _pil_opaque_bounds(image)
             if bounds is not None:
                 sizes.append((bounds.width(), bounds.height()))
                 npc_content[int(pix.cacheKey())] = bounds
@@ -1003,15 +1093,12 @@ def _bake_map(game_map: GameMap) -> _MapCache:
             built: list[QPixmap] = []
             for image in frames:
                 pix = _to_pixmap(image)
-                bounds = _pixmap_opaque_bounds(pix)
+                bounds = _pil_opaque_bounds(image)
                 if bounds is not None:
                     sizes.append((bounds.width(), bounds.height()))
                     npc_content[int(pix.cacheKey())] = bounds
                 built.append(pix)
             walk_pix[code] = built
-        shared = npc_shared_scale(float(draw_w), float(draw_h), sizes) if sizes else 1.0
-        # Keep original pixmaps; shared scale is applied at draw time like the field.
-        del shared
         npc_idle.append(idle_pix)
         npc_walk.append(walk_pix)
         npc_sizes.append(sizes)
@@ -1132,17 +1219,48 @@ def _scaled_pixmap(pixmap: QPixmap, width: int, height: int) -> QPixmap:
     )
 
 
+def _pil_opaque_bounds(image: Image.Image, *, alpha: int = 16) -> QRectF | None:
+    alpha_channel = image.convert("RGBA").getchannel("A")
+    box = alpha_channel.point(lambda value: 255 if value >= alpha else 0).getbbox()
+    if box is None:
+        return None
+    left, top, right, bottom = box
+    return QRectF(left, top, right - left, bottom - top)
+
+
 def _pixmap_opaque_bounds(pixmap: QPixmap, *, alpha: int = 16) -> QRectF | None:
+    """Fallback when only a QPixmap is available (draw-time). Prefer PIL at bake time."""
     image = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
     width, height = image.width(), image.height()
+    if width <= 0 or height <= 0:
+        return None
+    ptr = image.bits()
+    ptr.setsize(image.sizeInBytes())
+    buffer = bytes(ptr)
+    stride = image.bytesPerLine()
     left, top, right, bottom = width, height, -1, -1
     for y in range(height):
+        row = y * stride
         for x in range(width):
-            if image.pixelColor(x, y).alpha() >= alpha:
-                left = min(left, x)
-                top = min(top, y)
-                right = max(right, x)
-                bottom = max(bottom, y)
+            if buffer[row + x * 4 + 3] >= alpha:
+                if x < left:
+                    left = x
+                if y < top:
+                    top = y
+                if x > right:
+                    right = x
+                if y > bottom:
+                    bottom = y
+                break
+        for x in range(width - 1, left - 1, -1):
+            if buffer[row + x * 4 + 3] >= alpha:
+                if x > right:
+                    right = x
+                if y < top:
+                    top = y
+                if y > bottom:
+                    bottom = y
+                break
     if right < left or bottom < top:
         return None
     return QRectF(left, top, right - left + 1, bottom - top + 1)
