@@ -6,6 +6,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+_OPPOSITE_FACING = {
+    "N": "S",
+    "S": "N",
+    "E": "W",
+    "W": "E",
+    "NE": "SW",
+    "SW": "NE",
+    "NW": "SE",
+    "SE": "NW",
+}
+
+
+def opposite_facing(facing: str) -> str:
+    return _OPPOSITE_FACING.get(facing, "S")
+
+
 @dataclass
 class MapTransfer:
     """Step onto (from_x, from_y) on from_map to arrive on to_map."""
@@ -17,6 +33,17 @@ class MapTransfer:
     to_x: int
     to_y: int
     facing: str = "S"
+
+    def reversed(self) -> MapTransfer:
+        return MapTransfer(
+            from_map=self.to_map,
+            from_x=self.to_x,
+            from_y=self.to_y,
+            to_map=self.from_map,
+            to_x=self.from_x,
+            to_y=self.from_y,
+            facing=opposite_facing(self.facing),
+        )
 
 
 @dataclass
@@ -64,16 +91,43 @@ class WorldData:
                 return transfer
         return None
 
-    def set_transfer(self, transfer: MapTransfer) -> None:
+    def set_transfer(self, transfer: MapTransfer, *, mutual: bool = True) -> None:
+        """Link a cell to another map. By default also links the return path."""
         self.remove_transfer(transfer.from_map, transfer.from_x, transfer.from_y)
         self.transfers.append(transfer)
+        if mutual:
+            back = transfer.reversed()
+            self.remove_transfer(back.from_map, back.from_x, back.from_y)
+            self.transfers.append(back)
 
-    def remove_transfer(self, map_name: str, x: int, y: int) -> None:
+    def remove_transfer(self, map_name: str, x: int, y: int, *, mutual: bool = True) -> None:
+        existing = self.transfer_at(map_name, x, y)
         self.transfers = [
             item
             for item in self.transfers
             if not (item.from_map == map_name and item.from_x == x and item.from_y == y)
         ]
+        if mutual and existing is not None:
+            self.transfers = [
+                item
+                for item in self.transfers
+                if not (
+                    item.from_map == existing.to_map
+                    and item.from_x == existing.to_x
+                    and item.from_y == existing.to_y
+                    and item.to_map == existing.from_map
+                    and item.to_x == existing.from_x
+                    and item.to_y == existing.from_y
+                )
+            ]
+
+    def linked_maps(self, map_name: str) -> list[str]:
+        names = {
+            item.to_map
+            for item in self.transfers
+            if item.from_map == map_name and item.to_map.strip()
+        }
+        return sorted(names)
 
     def dialogue_for(self, map_name: str, placement_uid: int) -> list[str]:
         for item in self.dialogues:

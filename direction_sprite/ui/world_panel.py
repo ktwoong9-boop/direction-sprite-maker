@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
 from direction_sprite.library import list_characters
 from direction_sprite.npc import NPC_DIRECTION_LABELS, NPC_DIRECTIONS
 from direction_sprite.ui.game_view import GameWindow, render_map_overview
-from direction_sprite.world import MapTransfer, WorldData
+from direction_sprite.world import MapTransfer, WorldData, opposite_facing
 from direction_sprite.world_library import (
     copy_music_into_world,
     delete_world,
@@ -233,8 +233,9 @@ class WorldPanel(QWidget):
         center_layout = QVBoxLayout(center)
         center_layout.setContentsMargins(8, 8, 8, 8)
         hint = QLabel(
-            "왼쪽 맵에서 출발 칸을 누르고, 오른쪽 맵에서 도착 칸을 누르세요. "
-            "두 칸이 정해지면 이동이 바로 연결됩니다. 주황=출발 지점, 초록=도착 지점."
+            "왼쪽·오른쪽 맵에서 칸을 하나씩 누르면 서로 오갈 수 있게 양방향으로 연결됩니다. "
+            "다른 맵과도 이어서 연결하려면 「다른 맵 연결 추가」로 도착 맵을 바꾼 뒤 칸을 다시 찍으세요. "
+            "주황=이 맵의 이동 칸, 초록=상대 맵의 이동 칸."
         )
         hint.setWordWrap(True)
         hint.setObjectName("hint")
@@ -276,18 +277,33 @@ class WorldPanel(QWidget):
         link_row.addWidget(self.link_label, 1)
         self.facing_combo = QComboBox()
         for code in NPC_DIRECTIONS:
-            self.facing_combo.addItem(f"도착 방향 {NPC_DIRECTION_LABELS.get(code, code)}", code)
+            self.facing_combo.addItem(f"이쪽→상대 방향 {NPC_DIRECTION_LABELS.get(code, code)}", code)
         self.facing_combo.currentIndexChanged.connect(self._on_facing_changed)
         link_row.addWidget(self.facing_combo)
-        self.clear_transfer_button = QPushButton("이 출발 칸 연결 지우기")
+        self.add_link_button = QPushButton("다른 맵 연결 추가")
+        self.add_link_button.setToolTip(
+            "지금 고른 칸은 두고, 오른쪽 도착 맵만 비운 뒤 새 맵을 고르게 합니다. "
+            "새 맵에서 칸을 누르면 추가 양방향 연결이 생깁니다."
+        )
+        self.add_link_button.clicked.connect(self._start_another_link)
+        link_row.addWidget(self.add_link_button)
+        self.clear_transfer_button = QPushButton("이 칸 연결 지우기")
+        self.clear_transfer_button.setToolTip("선택한 칸의 양방향 연결을 모두 지웁니다.")
         self.clear_transfer_button.clicked.connect(self._clear_transfer)
         link_row.addWidget(self.clear_transfer_button)
         center_layout.addLayout(link_row)
 
+        linked_row = QHBoxLayout()
+        linked_row.addWidget(QLabel("연결된 맵:"))
+        self.linked_maps_label = QLabel("(없음)")
+        self.linked_maps_label.setWordWrap(True)
+        linked_row.addWidget(self.linked_maps_label, 1)
+        center_layout.addLayout(linked_row)
+
         self.transfer_list = QListWidget()
-        self.transfer_list.setMaximumHeight(110)
+        self.transfer_list.setMaximumHeight(120)
         self.transfer_list.itemClicked.connect(self._on_transfer_list_clicked)
-        center_layout.addWidget(QLabel("이 출발 맵의 이동 목록 (클릭하면 칸으로 이동)"))
+        center_layout.addWidget(QLabel("양방향 연결 목록 (클릭하면 양쪽 칸으로 이동)"))
         center_layout.addWidget(self.transfer_list)
         splitter.addWidget(center)
         splitter.setStretchFactor(0, 0)
@@ -530,16 +546,35 @@ class WorldPanel(QWidget):
 
     def _fill_transfer_list(self) -> None:
         self.transfer_list.clear()
+        seen: set[tuple] = set()
         for item in self._world.transfers:
             if item.from_map != self._from_map:
                 continue
+            key = tuple(
+                sorted(
+                    [
+                        (item.from_map, item.from_x, item.from_y),
+                        (item.to_map, item.to_x, item.to_y),
+                    ]
+                )
+            )
+            if key in seen:
+                continue
+            seen.add(key)
             text = (
-                f"({item.from_x},{item.from_y}) → {item.to_map} ({item.to_x},{item.to_y}) "
-                f"· {NPC_DIRECTION_LABELS.get(item.facing, item.facing)}"
+                f"{self._from_map} ({item.from_x},{item.from_y})  ↔  "
+                f"{item.to_map} ({item.to_x},{item.to_y})  · "
+                f"{NPC_DIRECTION_LABELS.get(item.facing, item.facing)}"
+                f"/{NPC_DIRECTION_LABELS.get(opposite_facing(item.facing), opposite_facing(item.facing))}"
             )
             row = QListWidgetItem(text)
-            row.setData(Qt.ItemDataRole.UserRole, (item.from_x, item.from_y, item.to_map, item.to_x, item.to_y))
+            row.setData(
+                Qt.ItemDataRole.UserRole,
+                (item.from_x, item.from_y, item.to_map, item.to_x, item.to_y, item.facing),
+            )
             self.transfer_list.addItem(row)
+        linked = self._world.linked_maps(self._from_map) if self._from_map else []
+        self.linked_maps_label.setText(", ".join(linked) if linked else "(없음)")
 
     def _on_from_cell(self, x: int, y: int) -> None:
         self._from_cell = (x, y)
@@ -589,7 +624,8 @@ class WorldPanel(QWidget):
                 to_x=tx,
                 to_y=ty,
                 facing=facing,
-            )
+            ),
+            mutual=True,
         )
         from_map = self._maps.get(self._from_map)
         if from_map is not None:
@@ -601,19 +637,39 @@ class WorldPanel(QWidget):
             self.from_preview.set_map(from_map, markers=markers, selected=self._from_cell)
         self._refresh_to_markers()
         self._fill_transfer_list()
-        self.append_log(f"이동 연결: {self._from_map}({fx},{fy}) → {self._to_map}({tx},{ty})")
+        back = opposite_facing(facing)
+        self.append_log(
+            f"양방향 연결: {self._from_map}({fx},{fy}) ↔ {self._to_map}({tx},{ty}) "
+            f"({NPC_DIRECTION_LABELS.get(facing, facing)}/{NPC_DIRECTION_LABELS.get(back, back)})"
+        )
 
     def _on_facing_changed(self, *_args) -> None:
         if self._from_cell is None or self._to_cell is None or not self._from_map or not self._to_map:
             return
         self._try_link()
 
+    def _start_another_link(self) -> None:
+        """Keep the from map, clear the destination so another map can be linked."""
+        if not self._from_map:
+            QMessageBox.information(self, "월드", "먼저 왼쪽에서 출발 맵을 고르세요.")
+            return
+        self._to_cell = None
+        self.to_cell_label.setText("도착 칸: (없음)")
+        self.to_map_combo.blockSignals(True)
+        self.to_map_combo.setCurrentIndex(0)
+        self.to_map_combo.blockSignals(False)
+        self._to_map = ""
+        self.to_preview.set_map(None)
+        self._update_link_label()
+        self.to_map_combo.showPopup()
+        self.append_log("다른 맵 연결: 오른쪽에서 새 도착 맵을 고른 뒤 칸을 누르세요.")
+
     def _clear_transfer(self) -> None:
         if not self._from_map or self._from_cell is None:
-            QMessageBox.information(self, "월드", "지울 출발 칸을 왼쪽 맵에서 고르세요.")
+            QMessageBox.information(self, "월드", "지울 칸을 왼쪽 맵에서 고르세요.")
             return
         x, y = self._from_cell
-        self._world.remove_transfer(self._from_map, x, y)
+        self._world.remove_transfer(self._from_map, x, y, mutual=True)
         self._to_cell = None
         self.to_cell_label.setText("도착 칸: (없음)")
         from_map = self._maps.get(self._from_map)
@@ -627,13 +683,14 @@ class WorldPanel(QWidget):
         self._refresh_to_markers()
         self._fill_transfer_list()
         self._update_link_label()
-        self.append_log(f"이동 연결 삭제: {self._from_map}({x},{y})")
+        self.append_log(f"양방향 연결 삭제: {self._from_map}({x},{y})")
 
     def _on_transfer_list_clicked(self, item: QListWidgetItem) -> None:
         data = item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(data, tuple) or len(data) != 5:
+        if not isinstance(data, tuple) or len(data) < 5:
             return
-        from_x, from_y, to_map, to_x, to_y = data
+        from_x, from_y, to_map, to_x, to_y = data[:5]
+        facing = data[5] if len(data) > 5 else "S"
         self._from_cell = (int(from_x), int(from_y))
         self.from_cell_label.setText(f"출발 칸: ({from_x}, {from_y})")
         self.from_preview.select_cell(self._from_cell)
@@ -643,21 +700,30 @@ class WorldPanel(QWidget):
         self._to_cell = (int(to_x), int(to_y))
         self.to_cell_label.setText(f"도착 칸: ({to_x}, {to_y})")
         self.to_preview.select_cell(self._to_cell)
+        facing_index = self.facing_combo.findData(str(facing))
+        if facing_index >= 0:
+            self.facing_combo.blockSignals(True)
+            self.facing_combo.setCurrentIndex(facing_index)
+            self.facing_combo.blockSignals(False)
         self._update_link_label()
 
     def _update_link_label(self) -> None:
         if self._from_map and self._from_cell and self._to_map and self._to_cell:
             fx, fy = self._from_cell
             tx, ty = self._to_cell
-            facing = NPC_DIRECTION_LABELS.get(str(self.facing_combo.currentData() or "S"), "남")
+            facing = str(self.facing_combo.currentData() or "S")
+            back = opposite_facing(facing)
             self.link_label.setText(
-                f"연결: {self._from_map} ({fx},{fy})  →  {self._to_map} ({tx},{ty})  · 도착 방향 {facing}"
+                f"양방향: {self._from_map} ({fx},{fy})  ↔  {self._to_map} ({tx},{ty})  · "
+                f"{NPC_DIRECTION_LABELS.get(facing, facing)}/{NPC_DIRECTION_LABELS.get(back, back)}"
             )
         elif self._from_map and self._from_cell:
             fx, fy = self._from_cell
-            self.link_label.setText(f"연결: {self._from_map} ({fx},{fy}) → (오른쪽 맵에서 도착 칸을 누르세요)")
+            self.link_label.setText(
+                f"연결 중: {self._from_map} ({fx},{fy}) ↔ (오른쪽에서 맵·칸을 고르세요)"
+            )
         else:
-            self.link_label.setText("연결: (왼쪽에서 출발 칸, 오른쪽에서 도착 칸을 누르세요)")
+            self.link_label.setText("연결: (왼쪽·오른쪽 맵에서 칸을 누르면 서로 오가도록 연결됩니다)")
 
     def _pick_music(self) -> None:
         if not self._from_map:
