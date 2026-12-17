@@ -164,6 +164,8 @@ class WorldPanel(QWidget):
         setup_box = QGroupBox("기본 설정")
         setup = QFormLayout(setup_box)
         self.main_map_combo = QComboBox()
+        self.main_map_combo.setToolTip("테스트 시작 맵입니다. 고르면 가운데 미리보기에 바로 열리고 이동 칸을 찍을 수 있습니다.")
+        self.main_map_combo.currentIndexChanged.connect(self._on_main_map_chosen)
         setup.addRow("메인 맵", self.main_map_combo)
         self.hero_combo = QComboBox()
         setup.addRow("주인공", self.hero_combo)
@@ -308,10 +310,13 @@ class WorldPanel(QWidget):
         self.map_list.clear()
         for name in maps:
             self.map_list.addItem(name)
-        if current_map:
-            matches = self.map_list.findItems(current_map, Qt.MatchFlag.MatchExactly)
+        focus = current_map or str(self.main_map_combo.currentData() or self._world.main_map or "")
+        if focus:
+            matches = self.map_list.findItems(focus, Qt.MatchFlag.MatchExactly)
             if matches:
                 self.map_list.setCurrentItem(matches[0])
+            else:
+                self._show_map(focus)
 
         self.library_combo.clear()
         worlds = list_worlds()
@@ -396,8 +401,24 @@ class WorldPanel(QWidget):
         self.reload_lists()
         self.append_log(f"월드 삭제: {name}")
 
+    def _on_main_map_chosen(self, *_args) -> None:
+        name = str(self.main_map_combo.currentData() or "").strip()
+        self._world.main_map = name
+        if not name:
+            return
+        matches = self.map_list.findItems(name, Qt.MatchFlag.MatchExactly)
+        if matches:
+            if self.map_list.currentItem() is matches[0]:
+                self._show_map(name)
+            else:
+                self.map_list.setCurrentItem(matches[0])
+        else:
+            self._show_map(name)
+
     def _on_map_selected(self, name: str) -> None:
-        name = name.strip()
+        self._show_map(name.strip())
+
+    def _show_map(self, name: str) -> None:
         self._current_map = name
         self._selected_cell = None
         self.cell_label.setText("칸을 선택하세요")

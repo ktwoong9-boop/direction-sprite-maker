@@ -1056,8 +1056,27 @@ def render_map_overview(game_map: GameMap, *, max_side: int = 480) -> QPixmap:
                 painter.drawPixmap(x * size, y * size, _to_pixmap(frames[tile]))
             if game_map.collision[y * game_map.width + x] == 1 and not game_map.cell_layers(x, y):
                 painter.fillRect(x * size, y * size, size, size, QColor(40, 40, 48))
+    # Structures (front-most last) so the overview matches the map layout.
+    for placed in sorted(game_map.placements, key=lambda item: (item.y, item.x)):
+        prop_index = placed.prop_id - 1
+        if prop_index < 0 or prop_index >= len(game_map.props):
+            continue
+        prop = game_map.props[prop_index]
+        if not prop.frames:
+            continue
+        left, top, picture_w, picture_h = game_map.picture_rect(placed.x, placed.y, prop)
+        draw_w = max(1, int(round(picture_w * size)))
+        draw_h = max(1, int(round(picture_h * size)))
+        frame = prop.frames[0].convert("RGBA").resize((draw_w, draw_h), Image.Resampling.BILINEAR)
+        painter.drawPixmap(int(round(left * size)), int(round(top * size)), _to_pixmap(frame))
     for placed in game_map.npc_placements:
-        painter.fillRect(placed.x * size + 1, placed.y * size + 1, max(2, size - 2), max(2, size - 2), QColor("#6ec6ff"))
+        painter.fillRect(
+            placed.x * size + 1,
+            placed.y * size + 1,
+            max(2, size - 2),
+            max(2, size - 2),
+            QColor("#6ec6ff"),
+        )
     painter.end()
     return QPixmap.fromImage(image)
 
