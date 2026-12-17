@@ -10,7 +10,15 @@ from pathlib import Path
 from PIL import Image
 
 from direction_sprite.config import APP_DIR
-from direction_sprite.structure import BLOCK_BASE, align_structure_frames, resolve_blocked
+from direction_sprite.structure import (
+    BLOCK_BASE,
+    FIT_CONTAIN,
+    align_structure_frames,
+    clamp_picture,
+    picture_tiles,
+    resolve_blocked,
+    tighten_frames,
+)
 
 STRUCTURES_DIR = APP_DIR / "structures"
 _INVALID = set('\\/:*?"<>|')
@@ -28,10 +36,18 @@ class SavedStructure:
     subject: str = ""
     motion: str = ""
     style: str = ""
+    camera: str = "side"
     blocked: list[bool] | None = None
-    source_frames: list[Image.Image] | None = None
-    picture_scale: float = 1.0
-    size_percent: int = 100
+    picture_width: float = 0.0
+    picture_height: float = 0.0
+    target_width: float = 0.0
+    target_height: float = 0.0
+    fit: str = FIT_CONTAIN
+
+    @property
+    def trimmed(self) -> bool:
+        """False for older saves whose frames fill the whole footprint."""
+        return self.picture_width > 0 and self.picture_height > 0
 
 
 def list_saved_structures() -> list[tuple[str, Image.Image]]:
@@ -68,17 +84,20 @@ def save_structure(
     fps: int,
     block_mode: str,
     style: str = "",
+    camera: str = "side",
     blocked: list[bool] | None = None,
-    picture_scale: float = 1.0,
-    source_frames: list[Image.Image] | None = None,
-    size_percent: int = 100,
+    target_width: float,
+    target_height: float,
+    fit: str = FIT_CONTAIN,
 ) -> Path:
+    """Save trimmed frames and the size they take on the map, in tiles."""
     display_name = name.strip()
     if not display_name:
         raise ValueError("구조물 이름을 입력하세요.")
     if not frames:
         raise ValueError("저장할 구조물 그림이 없습니다.")
-    fitted = align_structure_frames(frames)
+    fitted = tighten_frames(frames)
+    picture_width, picture_height = picture_tiles(fitted, target_width, target_height, fit)
     folder = _folder_for(display_name) or (structures_dir() / _safe_folder(display_name))
     _require_inside(folder)
     if folder.exists():
@@ -106,17 +125,14 @@ def save_structure(
             for cell in resolve_blocked(width_tiles, height_tiles, block_mode, blocked)
         ],
         "style": style,
-        "picture_scale": round(float(picture_scale), 3),
-        "size_percent": min(100, max(30, int(size_percent))),
+        "camera": camera or "side",
+        "picture_width": picture_width,
+        "picture_height": picture_height,
+        "target_width": clamp_picture(target_width),
+        "target_height": clamp_picture(target_height),
+        "fit": fit,
         "files": names,
     }
-    sources = source_frames or frames
-    source_names: list[str] = []
-    for index, image in enumerate(sources):
-        filename = f"source_{index:02d}.png"
-        image.save(frame_dir / filename, format="PNG")
-        source_names.append(filename)
-    payload["source_files"] = source_names
     (folder / "manifest.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -130,9 +146,12 @@ def load_saved_structure(name: str) -> SavedStructure:
         raise ValueError("저장한 구조물을 찾지 못했습니다.")
     data = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     count = int(data.get("frames") or 1)
-    frames = align_structure_frames(
-        [_load_rgba(folder / "frames" / f"frame_{index:02d}.png") for index in range(count)]
-    )
+    frames = [_load_rgba(folder / "frames" / f"frame_{index:02d}.png") for index in range(count)]
+    picture_width = float(data.get("picture_width") or 0)
+    picture_height = float(data.get("picture_height") or 0)
+    if picture_width <= 0 or picture_height <= 0:
+        frames = align_structure_frames(frames)
+        picture_width = picture_height = 0.0
     width_tiles = int(data.get("width_tiles") or 1)
     height_tiles = int(data.get("height_tiles") or 1)
     block_mode = str(data.get("block_mode") or BLOCK_BASE)
@@ -153,19 +172,14 @@ def load_saved_structure(name: str) -> SavedStructure:
         subject=str(data.get("subject") or ""),
         motion=str(data.get("motion") or ""),
         style=str(data.get("style") or ""),
+        camera=str(data.get("camera") or "side"),
         blocked=resolve_blocked(width_tiles, height_tiles, block_mode, blocked),
-        source_frames=_load_source_frames(folder, data, frames),
-        picture_scale=float(data.get("picture_scale") or 1),
-        size_percent=int(data.get("size_percent") or 100),
+        picture_width=picture_width,
+        picture_height=picture_height,
+        target_width=float(data.get("target_width") or picture_width),
+        target_height=float(data.get("target_height") or picture_height),
+        fit=str(data.get("fit") or FIT_CONTAIN),
     )
-
-
-def _load_source_frames(folder: Path, data: dict, frames: list[Image.Image]) -> list[Image.Image]:
-    names = data.get("source_files")
-    if not isinstance(names, list) or not names:
-        return [image.copy() for image in frames]
-    loaded = [_load_rgba(folder / "frames" / str(name)) for name in names]
-    return loaded or [image.copy() for image in frames]
 
 
 def delete_structure(name: str) -> None:

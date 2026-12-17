@@ -9,6 +9,7 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import (
     QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -16,7 +17,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
-    QSlider,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QVBoxLayout,
@@ -25,18 +26,24 @@ from PyQt6.QtWidgets import (
 
 from direction_sprite.structure import (
     BLOCK_LABELS,
-    DEFAULT_SIZE_PERCENT,
+    DEFAULT_CAMERA,
     DEFAULT_STYLE,
+    FIT_CONTAIN,
+    FIT_LABELS,
     FRAME_CHOICES,
     MAX_FOOTPRINT,
+    MAX_PICTURE,
+    MIN_PICTURE,
+    STRUCTURE_CAMERAS,
     StructureSettings,
     default_blocked,
     list_structures,
-    content_scale_limit,
     mode_for_mask,
+    picture_tiles,
     remap_blocked,
     resolve_blocked,
-    scale_structure_frames,
+    tighten_frames,
+    visible_tiles,
 )
 from direction_sprite.structure_library import (
     delete_structure,
@@ -46,6 +53,7 @@ from direction_sprite.structure_library import (
     structure_exists,
 )
 from direction_sprite.ui.footprint_grid import FootprintGrid
+from direction_sprite.ui.structure_preview import StructurePreview
 from direction_sprite.tileset_library import list_saved_tilesets, tileset_preview_path
 
 
@@ -55,8 +63,8 @@ class StructurePanel(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self._frames: list[Image.Image] = []
-        self._source_frames: list[Image.Image] = []
-        self._picture_scale = 1.0
+        self._pixmaps: list[QPixmap] = []
+        self._picture_linked = True
         self._frame_index = 0
         self._settings = StructureSettings("", "", 1, 2, 1, 4, "base", DEFAULT_STYLE)
         self._build()
@@ -64,6 +72,7 @@ class StructurePanel(QWidget):
         self._timer.setInterval(250)
         self._timer.timeout.connect(self._advance)
         self.reload_references()
+        self._refresh_size()
 
     def settings(self) -> StructureSettings:
         frames = int(self.frame_combo.currentData())
@@ -79,7 +88,10 @@ class StructurePanel(QWidget):
             ),
             style=self.style_edit.text().strip(),
             blocked=self.block_grid.mask(),
-            size_percent=self.size_spin.value(),
+            picture_width=self.picture_w_spin.value(),
+            picture_height=self.picture_h_spin.value(),
+            fit=str(self.fit_combo.currentData() or FIT_CONTAIN),
+            camera=str(self.camera_combo.currentData() or DEFAULT_CAMERA),
         )
 
     def frames(self) -> list[Image.Image]:
@@ -94,6 +106,7 @@ class StructurePanel(QWidget):
     def set_busy(self, busy: bool) -> None:
         self.generate_button.setEnabled(not busy)
         self.save_button.setEnabled(not busy and bool(self._frames))
+        self.reset_button.setEnabled(not busy)
 
     def show_result(
         self,
@@ -101,33 +114,59 @@ class StructurePanel(QWidget):
         settings: StructureSettings,
         source: str,
         *,
-        source_frames: list[Image.Image] | None = None,
-        picture_scale: float = 1.0,
+        legacy: bool = False,
     ) -> None:
-        self._source_frames = [image.copy() for image in (source_frames or frames)]
-        self._picture_scale = picture_scale
-        self._frames = scale_structure_frames(self._source_frames, picture_scale)
+        """Show frames. Legacy frames fill their whole footprint and keep their visible size."""
+        if legacy:
+            settings.picture_width, settings.picture_height = visible_tiles(
+                frames, settings.width_tiles, settings.height_tiles
+            )
+            settings.fit = FIT_CONTAIN
+        self._frames = tighten_frames(frames)
+        self._pixmaps = [_pixmap(image) for image in self._frames]
         self._settings = settings
         self._frame_index = 0
         self.save_button.setEnabled(bool(frames))
         if not self.save_name.text().strip():
             self.save_name.setText(settings.subject[:40])
-        self.width_spin.blockSignals(True)
-        self.height_spin.blockSignals(True)
-        self.block_combo.blockSignals(True)
+        self._picture_linked = False
+        for widget in (
+            self.width_spin,
+            self.height_spin,
+            self.block_combo,
+            self.picture_w_spin,
+            self.picture_h_spin,
+            self.fit_combo,
+            self.camera_combo,
+        ):
+            widget.blockSignals(True)
         self.width_spin.setValue(settings.width_tiles)
         self.height_spin.setValue(settings.height_tiles)
         self.fps_spin.setValue(settings.fps)
-        self.size_spin.setValue(settings.size_percent)
+        self.picture_w_spin.setValue(settings.picture_width)
+        self.picture_h_spin.setValue(settings.picture_height)
+        fit = self.fit_combo.findData(settings.fit)
+        if fit >= 0:
+            self.fit_combo.setCurrentIndex(fit)
         index = self.frame_combo.findData(settings.frames)
         if index >= 0:
             self.frame_combo.setCurrentIndex(index)
         block = self.block_combo.findData(settings.block_mode)
         if block >= 0:
             self.block_combo.setCurrentIndex(block)
-        self.width_spin.blockSignals(False)
-        self.height_spin.blockSignals(False)
-        self.block_combo.blockSignals(False)
+        camera = self.camera_combo.findData(settings.camera or DEFAULT_CAMERA)
+        if camera >= 0:
+            self.camera_combo.setCurrentIndex(camera)
+        for widget in (
+            self.width_spin,
+            self.height_spin,
+            self.block_combo,
+            self.picture_w_spin,
+            self.picture_h_spin,
+            self.fit_combo,
+            self.camera_combo,
+        ):
+            widget.blockSignals(False)
         self.block_grid.set_mask(
             settings.width_tiles,
             settings.height_tiles,
@@ -138,7 +177,6 @@ class StructurePanel(QWidget):
                 settings.blocked,
             ),
         )
-        self._configure_scale_slider()
         self.status_label.setText(source)
         interval = int(1000 / max(2, settings.fps))
         self._timer.setInterval(interval)
@@ -146,6 +184,7 @@ class StructurePanel(QWidget):
             self._timer.start()
         else:
             self._timer.stop()
+        self._refresh_size()
         self._show_frame()
 
     def append_log(self, message: str) -> None:
@@ -182,9 +221,16 @@ class StructurePanel(QWidget):
 
     def _build(self) -> None:
         splitter = QSplitter()
-        splitter.addWidget(self._build_form())
+        form_scroll = QScrollArea()
+        form_scroll.setWidgetResizable(True)
+        form_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        form_scroll.setMinimumWidth(380)
+        form_scroll.setWidget(self._build_form())
+        splitter.addWidget(form_scroll)
         splitter.addWidget(self._build_preview())
+        splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
+        splitter.setSizes([420, 700])
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(splitter)
@@ -192,7 +238,9 @@ class StructurePanel(QWidget):
     def _build_form(self) -> QWidget:
         panel = QWidget()
         layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 8, 12, 8)
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.subject_edit = QLineEdit()
         self.subject_edit.setPlaceholderText("예: 장식이 달린 크리스마스 트리")
         form.addRow("구조물", self.subject_edit)
@@ -209,13 +257,35 @@ class StructurePanel(QWidget):
         size_row.addWidget(QLabel("×"))
         size_row.addWidget(self.height_spin)
         size_row.addStretch(1)
-        form.addRow("가로×세로 칸", size_row)
-        self.size_spin = QSpinBox()
-        self.size_spin.setRange(30, 100)
-        self.size_spin.setSingleStep(5)
-        self.size_spin.setValue(DEFAULT_SIZE_PERCENT)
-        self.size_spin.setSuffix("%")
-        form.addRow("칸 대비 크기", self.size_spin)
+        form.addRow("바닥 칸", size_row)
+        self.picture_w_spin = QDoubleSpinBox()
+        self.picture_h_spin = QDoubleSpinBox()
+        for spin, value in ((self.picture_w_spin, 1.0), (self.picture_h_spin, 2.0)):
+            spin.setRange(MIN_PICTURE, MAX_PICTURE)
+            spin.setDecimals(2)
+            spin.setSingleStep(0.5)
+            spin.setValue(value)
+            spin.setSuffix("칸")
+            spin.valueChanged.connect(self._on_picture_edited)
+        picture_row = QHBoxLayout()
+        picture_row.addWidget(self.picture_w_spin)
+        picture_row.addWidget(QLabel("×"))
+        picture_row.addWidget(self.picture_h_spin)
+        picture_row.addStretch(1)
+        form.addRow("그림 크기", picture_row)
+        self.fit_combo = QComboBox()
+        for fit, label in FIT_LABELS:
+            self.fit_combo.addItem(label, fit)
+        self.fit_combo.setToolTip(
+            "높이에 맞춤: 그림 높이를 정확히 맞추고 가로는 그림 비율대로.\n"
+            "가로에 맞춤: 그림 가로를 정확히 맞추고 높이는 그림 비율대로.\n"
+            "가로·높이 안에 맞춤: 두 값을 넘지 않는 가장 큰 크기."
+        )
+        self.fit_combo.currentIndexChanged.connect(self._refresh_size)
+        form.addRow("맞춤 기준", self.fit_combo)
+        self.actual_label = QLabel("")
+        self.actual_label.setObjectName("hint")
+        form.addRow("맵에서 크기", self.actual_label)
         self.frame_combo = QComboBox()
         for count in FRAME_CHOICES:
             label = "멈춤" if count == 1 else f"{count}장 반복"
@@ -234,33 +304,46 @@ class StructurePanel(QWidget):
         self.block_grid.set_mask(1, 2, default_blocked(1, 2, "base"))
         self.width_spin.valueChanged.connect(self._resize_mask)
         self.height_spin.valueChanged.connect(self._resize_mask)
+        self.block_grid.changed.connect(self._refresh_size)
         form.addRow("칸별 통과", self.block_grid)
+        block_hint = QLabel("초록=통과, 빨강=막힘. 칸을 눌러 바꿉니다.")
+        block_hint.setObjectName("hint")
+        form.addRow("", block_hint)
+        self.camera_combo = QComboBox()
+        for key, (label, _prompt) in STRUCTURE_CAMERAS.items():
+            self.camera_combo.addItem(label, key)
+        side = self.camera_combo.findData(DEFAULT_CAMERA)
+        if side >= 0:
+            self.camera_combo.setCurrentIndex(side)
+        self.camera_combo.setToolTip(
+            "캐릭터 시트와 같은 시점을 고르세요. 기본은 측면(눈높이)이라 "
+            "구조물이 위에서만 본 지붕처럼 그려지지 않습니다."
+        )
+        form.addRow("시점", self.camera_combo)
         self.style_edit = QLineEdit(DEFAULT_STYLE)
         form.addRow("스타일", self.style_edit)
         self.reference_combo = QComboBox()
         form.addRow("타일셋 참고", self.reference_combo)
         layout.addLayout(form)
         hint = QLabel(
-            "칸 대비 크기는 지정한 칸 중 그림을 얼마나 채울지입니다. 70%면 칸의 약 70% 크기로 만들고, "
-            "만든 뒤에는 그림 크기로 더 맞출 수 있습니다. 생성은 이미지 편집 1회입니다."
+            "바닥 칸은 맵에서 차지하고 막히는 땅입니다. 그림 크기는 맵에 보이는 크기이고, 바닥보다 위로 솟을 수 있습니다. "
+            "예: 눈더미 바닥 1×1·그림 1×0.6, 오두막 바닥 4×3·그림 4×5, 성 바닥 6×4·그림 6×9. "
+            "시점은 캐릭터와 맞춰 주세요. 기본 측면(눈높이)은 앞모습이 보이게 그려, 탑다운보다 입체감이 맞습니다. "
+            "만든 뒤에도 그림 크기와 맞춤 기준을 바꾸면 다시 생성하지 않고 바로 맞춰집니다. 생성은 이미지 편집 1회입니다."
         )
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        scale_row = QHBoxLayout()
-        self.scale_label = QLabel("그림 크기 100%")
-        self.scale_slider = QSlider(Qt.Orientation.Horizontal)
-        self.scale_slider.setRange(30, 100)
-        self.scale_slider.setValue(100)
-        self.scale_slider.setEnabled(False)
-        self.scale_slider.valueChanged.connect(self._apply_picture_scale)
-        scale_row.addWidget(self.scale_label)
-        scale_row.addWidget(self.scale_slider, 1)
-        layout.addLayout(scale_row)
+        action_row = QHBoxLayout()
         self.generate_button = QPushButton("구조물 생성")
         self.generate_button.setObjectName("primary")
         self.generate_button.clicked.connect(self.generate_requested.emit)
-        layout.addWidget(self.generate_button)
+        self.reset_button = QPushButton("새로 만들기")
+        self.reset_button.setToolTip("입력칸과 미리보기를 비우고 새 구조물을 처음부터 만듭니다.")
+        self.reset_button.clicked.connect(self.reset_workspace)
+        action_row.addWidget(self.generate_button, 1)
+        action_row.addWidget(self.reset_button)
+        layout.addLayout(action_row)
         save_row = QHBoxLayout()
         self.save_name = QLineEdit()
         self.save_name.setPlaceholderText("구조물 이름")
@@ -293,16 +376,72 @@ class StructurePanel(QWidget):
         self.log.setFixedHeight(100)
         self.log.setPlaceholderText("구조물 진행이 여기 표시됩니다.")
         layout.addWidget(self.log)
-        layout.addStretch(1)
         return panel
+
+    def reset_workspace(self) -> None:
+        """Clear the current prop so a new one can be authored from a blank form."""
+        self._timer.stop()
+        self._frames = []
+        self._pixmaps = []
+        self._frame_index = 0
+        self._picture_linked = True
+        self._settings = StructureSettings(
+            "", "", 1, 2, 1, 4, "base", DEFAULT_STYLE, camera=DEFAULT_CAMERA
+        )
+        self.subject_edit.clear()
+        self.motion_edit.clear()
+        self.style_edit.setText(DEFAULT_STYLE)
+        self.save_name.clear()
+        self.log.clear()
+        for widget in (
+            self.width_spin,
+            self.height_spin,
+            self.block_combo,
+            self.picture_w_spin,
+            self.picture_h_spin,
+            self.fit_combo,
+            self.frame_combo,
+            self.camera_combo,
+        ):
+            widget.blockSignals(True)
+        self.width_spin.setValue(1)
+        self.height_spin.setValue(2)
+        self.fps_spin.setValue(4)
+        self.picture_w_spin.setValue(1.0)
+        self.picture_h_spin.setValue(2.0)
+        fit = self.fit_combo.findData(FIT_CONTAIN)
+        if fit >= 0:
+            self.fit_combo.setCurrentIndex(fit)
+        frame = self.frame_combo.findData(1)
+        if frame >= 0:
+            self.frame_combo.setCurrentIndex(frame)
+        camera = self.camera_combo.findData(DEFAULT_CAMERA)
+        if camera >= 0:
+            self.camera_combo.setCurrentIndex(camera)
+        block = self.block_combo.findData("base")
+        if block >= 0:
+            self.block_combo.setCurrentIndex(block)
+        for widget in (
+            self.width_spin,
+            self.height_spin,
+            self.block_combo,
+            self.picture_w_spin,
+            self.picture_h_spin,
+            self.fit_combo,
+            self.frame_combo,
+            self.camera_combo,
+        ):
+            widget.blockSignals(False)
+        self.block_grid.set_mask(1, 2, default_blocked(1, 2, "base"))
+        self.save_button.setEnabled(False)
+        self.preview.set_frame(None)
+        self.status_label.setText("새 구조물을 만들 준비가 되었습니다. 이름과 칸 수를 정한 뒤 생성하세요.")
+        self._refresh_size()
 
     def _build_preview(self) -> QWidget:
         panel = QWidget()
         layout = QVBoxLayout(panel)
-        self.preview = QLabel("구조물을 만들면 여기 재생됩니다")
-        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(320, 320)
-        self.preview.setObjectName("frame")
+        self.preview = StructurePreview()
         layout.addWidget(self.preview, 1)
         self.status_label = QLabel("투명 배경의 구조물을 칸 수와 장면 수로 만듭니다.")
         self.status_label.setWordWrap(True)
@@ -316,6 +455,7 @@ class StructurePanel(QWidget):
             self.height_spin.value(),
             default_blocked(self.width_spin.value(), self.height_spin.value(), mode),
         )
+        self._refresh_size()
 
     def _resize_mask(self) -> None:
         old_width, old_height = self.block_grid.size_tiles()
@@ -329,6 +469,40 @@ class StructurePanel(QWidget):
                 self.width_spin.value(),
                 self.height_spin.value(),
             ),
+        )
+        if self._picture_linked:
+            for spin, value in (
+                (self.picture_w_spin, self.width_spin.value()),
+                (self.picture_h_spin, self.height_spin.value()),
+            ):
+                spin.blockSignals(True)
+                spin.setValue(value)
+                spin.blockSignals(False)
+        self._refresh_size()
+
+    def _on_picture_edited(self) -> None:
+        self._picture_linked = False
+        self._refresh_size()
+
+    def _picture_size(self) -> tuple[float, float]:
+        return picture_tiles(
+            self._frames,
+            self.picture_w_spin.value(),
+            self.picture_h_spin.value(),
+            str(self.fit_combo.currentData() or FIT_CONTAIN),
+        )
+
+    def _refresh_size(self) -> None:
+        width, height = self._picture_size()
+        if self._frames:
+            self.actual_label.setText(f"가로 {width:g}칸 × 높이 {height:g}칸")
+        else:
+            self.actual_label.setText("생성 뒤 그림 비율에 따라 정해집니다")
+            width, height = self.picture_w_spin.value(), self.picture_h_spin.value()
+        self.preview.set_scene(
+            (self.width_spin.value(), self.height_spin.value()),
+            self.block_grid.mask(),
+            (width, height),
         )
 
     def reload_library(self) -> None:
@@ -374,11 +548,13 @@ class StructurePanel(QWidget):
                 saved.block_mode,
                 saved.style,
                 list(saved.blocked or []),
-                saved.size_percent,
+                saved.target_width,
+                saved.target_height,
+                saved.fit,
+                camera=saved.camera or DEFAULT_CAMERA,
             ),
             f"보관함 '{saved.name}' 을 열었습니다. 그림 크기와 통과 칸을 고친 뒤 다시 저장할 수 있습니다.",
-            source_frames=saved.source_frames,
-            picture_scale=saved.picture_scale,
+            legacy=not saved.trimmed,
         )
 
     def _delete_saved(self) -> None:
@@ -421,10 +597,11 @@ class StructurePanel(QWidget):
                 fps=settings.fps,
                 block_mode=settings.block_mode,
                 style=settings.style or self._settings.style,
+                camera=settings.camera or DEFAULT_CAMERA,
                 blocked=settings.blocked,
-                picture_scale=self._picture_scale,
-                source_frames=self._source_frames,
-                size_percent=settings.size_percent,
+                target_width=settings.picture_width,
+                target_height=settings.picture_height,
+                fit=settings.fit,
             )
         except ValueError as exc:
             QMessageBox.warning(self, "구조물 저장", str(exc))
@@ -435,30 +612,6 @@ class StructurePanel(QWidget):
         self.append_log(f"구조물 저장: {folder}")
         self.reload_library()
 
-    def _configure_scale_slider(self) -> None:
-        if not self._source_frames:
-            self.scale_slider.setEnabled(False)
-            return
-        limit = max(1.0, content_scale_limit(self._source_frames))
-        maximum = max(100, int(round(limit * 100)))
-        value = int(round(self._picture_scale * 100))
-        value = min(maximum, max(30, value))
-        self.scale_slider.blockSignals(True)
-        self.scale_slider.setRange(30, maximum)
-        self.scale_slider.setValue(value)
-        self.scale_slider.blockSignals(False)
-        self.scale_slider.setEnabled(True)
-        self._picture_scale = value / 100
-        self.scale_label.setText(f"그림 크기 {value}%")
-
-    def _apply_picture_scale(self) -> None:
-        if not self._source_frames:
-            return
-        self._picture_scale = self.scale_slider.value() / 100
-        self.scale_label.setText(f"그림 크기 {self.scale_slider.value()}%")
-        self._frames = scale_structure_frames(self._source_frames, self._picture_scale)
-        self._show_frame()
-
     def _advance(self) -> None:
         if len(self._frames) < 2:
             return
@@ -466,20 +619,10 @@ class StructurePanel(QWidget):
         self._show_frame()
 
     def _show_frame(self) -> None:
-        if not self._frames:
-            self.preview.setText("구조물을 만들면 여기 재생됩니다")
-            self.preview.setPixmap(QPixmap())
+        if not self._pixmaps:
+            self.preview.set_frame(None)
             return
-        image = self._frames[self._frame_index]
-        pixmap = _pixmap(image)
-        target = self.preview.size()
-        if target.width() > 20 and target.height() > 20:
-            pixmap = pixmap.scaled(
-                target,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        self.preview.setPixmap(pixmap)
+        self.preview.set_frame(self._pixmaps[self._frame_index % len(self._pixmaps)])
 
 
 def _pixmap(image: Image.Image) -> QPixmap:

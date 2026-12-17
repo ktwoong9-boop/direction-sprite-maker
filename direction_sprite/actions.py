@@ -14,7 +14,7 @@ from direction_sprite.config import AppConfig
 from direction_sprite.generator import FrameFile, export_job_zip
 from direction_sprite.layout import camera_prompt, cell_instruction, direction_by_code
 from direction_sprite.openai_client import OpenAIError, edit_character_sheet
-from direction_sprite.sheet import remove_edge_background, slice_walk_cycle
+from direction_sprite.sheet import clean_sprite_sheet, place_rgba, slice_walk_cycle
 from direction_sprite.walk import WALK_PHASES, align_to_feet, reference_height
 
 CancelCheck = Callable[[], bool]
@@ -93,6 +93,10 @@ def build_action_prompt(spec: ActionSpec, camera: str, extra: str) -> str:
     lines = [
         "Create one looping 4-frame action of the character in the attached images.",
         "Keep the same identity, face, hair, outfit, colors, proportions, accessories, and art style.",
+        "Lock the body proportions of Image 1 in every cell: the same head-to-body ratio, "
+        "the same torso length, the same leg length, and the same limb thickness. "
+        "Do not enlarge the head, shorten the legs, or turn the figure more chibi. "
+        "If the figure must shrink to fit a cell, scale the whole body uniformly.",
         "Asymmetric costume details stay on the character's own left and right. Do not mirror the design.",
         camera_prompt(camera),
         f"Facing locked for every cell: {facing}",
@@ -168,6 +172,69 @@ def generate_actions(
             log(f"{spec.label} 실패: {exc}")
 
     clips, labels, sheets = _publish(strip_dir, frame_dir, action_dir, standing_height, log, errors)
+    _write_manifest(action_dir, clips, labels, errors)
+    if clips:
+        log(f"행동 시트 저장: {action_dir}")
+    else:
+        log("완성된 행동 시트가 없습니다.")
+    _refresh_export(output_dir, log)
+    return ActionResult(output_dir, clips, labels, errors, sheets)
+
+
+def reclean_actions(
+    output_dir: Path,
+    *,
+    idle_frames: list[FrameFile],
+    remove_background: bool,
+    tolerance: int,
+    strength: str,
+    log: Log,
+) -> bool:
+    """Clean every saved AI action original again and rebuild the action sheets. No image request."""
+    action_dir = output_dir / "actions"
+    strip_dir = action_dir / "strips"
+    if not strip_dir.is_dir():
+        return False
+    cleaned = 0
+    for spec in ACTIONS:
+        raw_path = strip_dir / f"{spec.action_id}_raw.png"
+        if not raw_path.is_file():
+            continue
+        with Image.open(raw_path) as source:
+            sheet = clean_sprite_sheet(
+                source,
+                remove_background=remove_background,
+                tolerance=tolerance,
+                strength=strength,
+            )
+        destination = strip_dir / f"{spec.action_id}.png"
+        temporary = destination.with_suffix(".tmp.png")
+        temporary.write_bytes(_png_bytes(sheet))
+        temporary.replace(destination)
+        cleaned += 1
+        log(f"행동 {spec.label}: 원본에서 다시 정리했습니다.")
+    if not cleaned:
+        return False
+    front = [_load_rgba(frame.path) for frame in idle_frames if frame.code == "S"]
+    errors: dict[str, str] = {}
+    clips, labels, _sheets = _publish(
+        strip_dir,
+        action_dir / "frames",
+        action_dir,
+        reference_height(front),
+        log,
+        errors,
+    )
+    _write_manifest(action_dir, clips, labels, errors)
+    return True
+
+
+def _write_manifest(
+    action_dir: Path,
+    clips: dict[str, list[Path]],
+    labels: dict[str, str],
+    errors: dict[str, str],
+) -> None:
     manifest = {
         "actions": {
             action_id: {"label": labels[action_id], "frames": [path.name for path in frames]}
@@ -179,12 +246,6 @@ def generate_actions(
         json.dumps(manifest, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    if clips:
-        log(f"행동 시트 저장: {action_dir}")
-    else:
-        log("완성된 행동 시트가 없습니다.")
-    _refresh_export(output_dir, log)
-    return ActionResult(output_dir, clips, labels, errors, sheets)
 
 
 def _generate_one(
@@ -213,9 +274,12 @@ def _generate_one(
         size=config.image_size,
         quality=config.image_quality,
     )
-    sheet = Image.open(BytesIO(raw)).convert("RGBA")
-    if remove_background:
-        sheet, _changed = remove_edge_background(sheet, tolerance)
+    sheet = clean_sprite_sheet(
+        Image.open(BytesIO(raw)),
+        remove_background=remove_background,
+        tolerance=tolerance,
+        strength=config.cleanup_strength,
+    )
     destination = strip_dir / f"{spec.action_id}.png"
     temporary = destination.with_suffix(".tmp.png")
     temporary.write_bytes(_png_bytes(sheet))
@@ -261,7 +325,7 @@ def _publish(
             labels[spec.action_id] = spec.label
             sheet = Image.new("RGBA", (row[0].width * WALK_PHASES, row[0].height), (0, 0, 0, 0))
             for index, image in enumerate(row):
-                sheet.paste(image, (index * image.width, 0), image)
+                place_rgba(sheet, image, (index * image.width, 0))
             sheet_path = action_dir / f"{spec.action_id}_sheet.png"
             sheet.save(sheet_path, format="PNG")
             sheets[spec.action_id] = sheet_path

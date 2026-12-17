@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QGridLayout, QToolButton, QWidget
+from PyQt6.QtCore import QSize, pyqtSignal
+from PyQt6.QtWidgets import QGridLayout, QSizePolicy, QToolButton, QWidget
 
 from direction_sprite.structure import default_blocked
+
+CELL_WIDTH = 56
+CELL_HEIGHT = 44
 
 
 class FootprintGrid(QWidget):
@@ -17,10 +20,14 @@ class FootprintGrid(QWidget):
         self._height = 1
         self._blocked = [True]
         self._layout = QGridLayout(self)
-        self._layout.setSpacing(4)
+        self._layout.setSpacing(6)
         self._layout.setContentsMargins(0, 0, 0, 0)
+        self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Minimum)
         self.setStyleSheet(
-            "QToolButton { border: 1px solid #3a3a3a; border-radius: 4px; background: #2f6b45; color: white; }"
+            "QToolButton {"
+            " border: 1px solid #3a3a3a; border-radius: 4px;"
+            " background: #2f6b45; color: white; font-size: 12px;"
+            "}"
             "QToolButton:checked { background: #8a3d3d; }"
         )
 
@@ -52,12 +59,22 @@ class FootprintGrid(QWidget):
                 button = QToolButton()
                 button.setCheckable(True)
                 button.setChecked(self._blocked[index])
-                button.setFixedSize(42, 36)
+                button.setFixedSize(CELL_WIDTH, CELL_HEIGHT)
+                button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
                 button.setText("막힘" if self._blocked[index] else "통과")
                 button.toggled.connect(
                     lambda checked, cell=index, control=button: self._toggle(cell, control, checked)
                 )
                 self._layout.addWidget(button, y, x)
+        gap = self._layout.spacing()
+        self.setMinimumSize(
+            self._width * CELL_WIDTH + max(0, self._width - 1) * gap,
+            self._height * CELL_HEIGHT + max(0, self._height - 1) * gap,
+        )
+        self.updateGeometry()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self.minimumSize()
 
     def _toggle(self, index: int, button: QToolButton, checked: bool) -> None:
         if 0 <= index < len(self._blocked):

@@ -1,0 +1,1129 @@
+"""Standalone game test window for a world: maps, transfers, dialogue, BGM.
+
+Does not reuse FieldView. Ground is baked into chunks; sprites are pre-scaled;
+off-screen props/NPCs are culled; distant NPCs skip AI until the camera nears.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from PIL import Image
+from PyQt6.QtCore import QPointF, QRectF, QUrl, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPixmap, QKeyEvent
+from PyQt6.QtWidgets import QMainWindow, QMessageBox, QWidget
+
+from direction_sprite.library import load_character
+from direction_sprite.motion import facing_code, input_axes, move_vector
+from direction_sprite.npc import (
+    BEHAVIOR_APPROACH,
+    BEHAVIOR_FLEE,
+    BEHAVIOR_IDLE,
+    BEHAVIOR_WANDER,
+    npc_content_dest,
+    npc_shared_scale,
+)
+from direction_sprite.npc_library import make_dialogue_face
+from direction_sprite.walk import FOOT_PAD, combat_facing, match_motions, run_lifts
+from direction_sprite.world import WorldData
+from direction_sprite.world_library import resolve_music_path
+from direction_sprite.worldmap import GameMap, MapNpcDef, load_map
+
+try:
+    from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+except ImportError:  # pragma: no cover - optional at runtime on some installs
+    QAudioOutput = None  # type: ignore[misc, assignment]
+    QMediaPlayer = None  # type: ignore[misc, assignment]
+
+CHUNK = 8
+NPC_AI_MARGIN = 3.0  # tiles beyond view before AI pauses
+RUN_SPEED = 1.8
+DOUBLE_TAP_SECONDS = 0.3
+JUMP_SECONDS = 0.62
+JUMP_CROUCH = 0.08
+JUMP_LANDING = 0.08
+JUMP_HEIGHT_RATIO = 0.45
+ATTACK_SECONDS = 0.72
+CYCLE_LENGTH_RATIO = 0.55
+RUN_CYCLE_RATIO = 1.2
+NPC_BASE_SPEED = 72.0
+NPC_APPROACH_STOP = 1.15
+NPC_FLEE_RADIUS = 4.5
+NPC_TALK_RADIUS = 1.6
+NPC_CYCLE_RATIO = 0.55
+PLAYER_RADIUS = 0.30
+NPC_RADIUS = 0.34
+DIRECTION_KEYS = {
+    Qt.Key.Key_W: "up",
+    Qt.Key.Key_Up: "up",
+    Qt.Key.Key_Down: "down",
+    Qt.Key.Key_Left: "left",
+    Qt.Key.Key_D: "right",
+    Qt.Key.Key_Right: "right",
+}
+
+
+@dataclass
+class _NpcActor:
+    def_index: int
+    placement_uid: int
+    x: float
+    y: float
+    facing: str
+    travel: float = 0.0
+    moving: bool = False
+    wander_vx: float = 0.0
+    wander_vy: float = 0.0
+    retarget_in: float = 0.0
+    active: bool = True
+
+
+@dataclass
+class _TalkState:
+    def_index: int
+    placement_uid: int
+    name: str
+    lines: list[str]
+    line_index: int = 0
+    face: QPixmap | None = None
+
+
+@dataclass
+class _MapCache:
+    game_map: GameMap
+    chunks: dict[tuple[int, int], QPixmap] = field(default_factory=dict)
+    prop_frames: list[list[QPixmap]] = field(default_factory=list)
+    prop_rects: list[tuple[float, float, float, float]] = field(default_factory=list)  # tile units
+    npc_idle: list[dict[str, QPixmap]] = field(default_factory=list)
+    npc_walk: list[dict[str, list[QPixmap]]] = field(default_factory=list)
+    npc_sizes: list[list[tuple[float, float]]] = field(default_factory=list)
+    npc_faces: list[QPixmap | None] = field(default_factory=list)
+    npc_content: dict[int, QRectF | None] = field(default_factory=dict)
+
+
+class GameCanvas(QWidget):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(720, 480)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._world: WorldData | None = None
+        self._world_name = ""
+        self._map_name = ""
+        self._cache: _MapCache | None = None
+        self._actors: list[_NpcActor] = []
+        self._talk: _TalkState | None = None
+        self._talk_hint = ""
+        self._prop_time = 0.0
+        self._idle: dict[str, QPixmap] = {}
+        self._walk: dict[str, list[QPixmap]] = {}
+        self._run: dict[str, list[QPixmap]] = {}
+        self._run_lift: dict[str, list[float]] = {}
+        self._jump: dict[str, list[QPixmap]] = {}
+        self._attack: dict[str, list[QPixmap]] = {}
+        self._special: dict[str, list[QPixmap]] = {}
+        self._action_frames: dict[str, list[QPixmap]] = {}
+        self._action_labels: dict[str, str] = {}
+        self._labels: dict[str, str] = {}
+        self._count = 8
+        self._body_height = 1
+        self._display_height = 128.0
+        self._held: set[int] = set()
+        self._position = QPointF(0, 0)
+        self._travel = 0.0
+        self._facing = "S"
+        self._emote: str | None = None
+        self._emote_time = 0.0
+        self._moving = False
+        self._running = False
+        self._released_at: dict[str, float] = {}
+        self._jump_time: float | None = None
+        self._combat_kind: str | None = None
+        self._combat_time: float | None = None
+        self._speed = 110.0
+        self._last = time.perf_counter()
+        self._transfer_lock = False
+        self._on_map_changed = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+
+    def set_world(self, world: WorldData, *, world_name: str) -> None:
+        self._world = world
+        self._world_name = world_name
+        if not world.main_map.strip():
+            raise ValueError("메인 맵을 지정하세요.")
+        self.enter_map(world.main_map.strip())
+
+    def set_protagonist(self, character_name: str) -> None:
+        saved = load_character(character_name)
+        self._labels = saved.labels
+        self._action_labels = {}
+        self._count = saved.count
+        clips = {"walk": saved.walk, **{k: v for k, v in saved.motions.items() if k != "walk"}}
+        self._idle, moving, self._action_frames, _cell, self._body_height, self._run_lift = _player_pixmaps(
+            saved.idle, clips, saved.actions
+        )
+        self._walk = moving.get("walk", {})
+        self._run = moving.get("run", {})
+        self._jump = moving.get("jump", {})
+        self._attack = moving.get("attack", {})
+        self._special = moving.get("special", {})
+        if self._facing not in self._idle and self._idle:
+            self._facing = "S" if "S" in self._idle else next(iter(self._idle))
+        if self._cache is not None:
+            self._display_height = float(self._cache.game_map.tile_size) * 2.0
+        self.update()
+
+    def set_on_map_changed(self, callback) -> None:
+        self._on_map_changed = callback
+
+    def enter_map(
+        self,
+        map_name: str,
+        *,
+        cell_x: int | None = None,
+        cell_y: int | None = None,
+        facing: str | None = None,
+    ) -> None:
+        game_map = load_map(map_name)
+        self._map_name = map_name
+        self._cache = _bake_map(game_map)
+        self._talk = None
+        self._talk_hint = ""
+        self._prop_time = 0.0
+        self._display_height = float(game_map.tile_size) * 2.0
+        self._actors = []
+        for placed in game_map.npc_placements:
+            def_index = placed.npc_id - 1
+            if def_index < 0 or def_index >= len(game_map.npc_defs):
+                continue
+            self._actors.append(
+                _NpcActor(
+                    def_index=def_index,
+                    placement_uid=placed.uid,
+                    x=(placed.x + 0.5) * game_map.tile_size,
+                    y=(placed.y + 0.5) * game_map.tile_size,
+                    facing=placed.facing or "S",
+                )
+            )
+        if cell_x is not None and cell_y is not None:
+            px = (cell_x + 0.5) * game_map.tile_size
+            py = (cell_y + 0.5) * game_map.tile_size
+            if game_map.can_stand(px, py):
+                self._position = QPointF(px, py)
+            else:
+                self._position = QPointF(*game_map.spawn_pixel())
+        else:
+            self._position = QPointF(*game_map.spawn_pixel())
+        if facing and facing in {"N", "S", "E", "W", "NE", "NW", "SE", "SW"}:
+            self._facing = facing
+        self._travel = 0.0
+        self._emote = None
+        self._jump_time = None
+        self._combat_kind = None
+        self._combat_time = None
+        self._transfer_lock = True
+        self._separate_overlaps()
+        if self._on_map_changed is not None:
+            self._on_map_changed(map_name)
+        self.update()
+
+    def current_map_name(self) -> str:
+        return self._map_name
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        self._last = time.perf_counter()
+        self._timer.start()
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._timer.stop()
+        self._held.clear()
+        super().hideEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.isAutoRepeat():
+            return
+        key = event.key()
+        if key == Qt.Key.Key_E:
+            self._interact()
+            return
+        if key == Qt.Key.Key_Space:
+            self._jump()
+            return
+        if key == Qt.Key.Key_A:
+            self._play_attack("attack")
+            return
+        if key == Qt.Key.Key_S:
+            self._play_attack("special")
+            return
+        if key in (Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_3, Qt.Key.Key_4):
+            actions = sorted(self._action_frames)
+            index = key - Qt.Key.Key_1
+            if 0 <= index < len(actions):
+                self._toggle_action(actions[index])
+            return
+        if key in DIRECTION_KEYS:
+            name = DIRECTION_KEYS[key]
+            released = self._released_at.get(name)
+            if released is not None and time.perf_counter() - released <= DOUBLE_TAP_SECONDS:
+                self._running = True
+            self._held.add(key)
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.isAutoRepeat():
+            return
+        key = event.key()
+        self._held.discard(key)
+        name = DIRECTION_KEYS.get(key)
+        if name is not None:
+            self._released_at[name] = time.perf_counter()
+        if not _held_names(self._held):
+            self._running = False
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        del event
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#121218"))
+        cache = self._cache
+        if cache is None:
+            painter.setPen(QColor("#ddd"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "맵을 불러오는 중…")
+            painter.end()
+            return
+        game_map = cache.game_map
+        size = game_map.tile_size
+        origin_x = self.width() / 2 - self._position.x()
+        origin_y = self.height() / 2 - self._position.y()
+        self._paint_chunks(painter, cache, origin_x, origin_y)
+        self._paint_sorted(painter, cache, origin_x, origin_y, size)
+        controls = "방향키·W/D 이동 · 두 번: 달리기 · Space 점프 · A 공격 · S 필살기 · 1~4 행동 · E 대화"
+        if self._talk is not None:
+            controls = "E: 다음 / 닫기"
+        painter.setPen(QColor("#f2f2f2"))
+        painter.drawText(
+            12,
+            self.height() - 16,
+            f"{self._map_name} · {self._labels.get(self._facing, self._facing)}   {controls}"
+            + (f"   {self._talk_hint}" if self._talk_hint else ""),
+        )
+        if self._talk is not None:
+            self._paint_talk(painter)
+        painter.end()
+
+    def _paint_chunks(self, painter: QPainter, cache: _MapCache, origin_x: float, origin_y: float) -> None:
+        game_map = cache.game_map
+        size = game_map.tile_size
+        chunk_px = CHUNK * size
+        max_cx = (game_map.width - 1) // CHUNK
+        max_cy = (game_map.height - 1) // CHUNK
+        first_cx = max(0, int((-origin_x) // chunk_px) - 1)
+        first_cy = max(0, int((-origin_y) // chunk_px) - 1)
+        last_cx = min(max_cx, int((self.width() - origin_x) // chunk_px) + 1)
+        last_cy = min(max_cy, int((self.height() - origin_y) // chunk_px) + 1)
+        for cy in range(first_cy, last_cy + 1):
+            for cx in range(first_cx, last_cx + 1):
+                pixmap = cache.chunks.get((cx, cy))
+                if pixmap is None:
+                    continue
+                painter.drawPixmap(
+                    QRectF(origin_x + cx * chunk_px, origin_y + cy * chunk_px, pixmap.width(), pixmap.height()),
+                    pixmap,
+                    QRectF(0, 0, pixmap.width(), pixmap.height()),
+                )
+
+    def _paint_sorted(
+        self,
+        painter: QPainter,
+        cache: _MapCache,
+        origin_x: float,
+        origin_y: float,
+        size: int,
+    ) -> None:
+        game_map = cache.game_map
+        view = QRectF(-origin_x - size, -origin_y - size, self.width() + size * 2, self.height() + size * 2)
+        actors: list[tuple[float, int, object]] = [(self._position.y(), 2, None)]
+        for index, placed in enumerate(game_map.placements):
+            prop_index = placed.prop_id - 1
+            if prop_index < 0 or prop_index >= len(cache.prop_frames):
+                continue
+            left, top, width, height = cache.prop_rects[index] if index < len(cache.prop_rects) else (0, 0, 0, 0)
+            rect = QRectF(left * size, top * size, width * size, height * size)
+            if not rect.intersects(view):
+                continue
+            actors.append(((placed.y + 1) * size, 0, (index, placed)))
+        for actor in self._actors:
+            if not QRectF(actor.x - size * 2, actor.y - size * 3, size * 4, size * 4).intersects(view):
+                continue
+            actors.append((actor.y, 1, actor))
+        actors.sort(key=lambda item: (item[0], item[1]))
+        for _feet, kind, payload in actors:
+            if kind == 2:
+                self._paint_player(painter)
+                continue
+            if kind == 1:
+                self._paint_npc(painter, cache, payload, origin_x, origin_y, size)
+                continue
+            index, placed = payload
+            prop = game_map.props[placed.prop_id - 1]
+            frames = cache.prop_frames[placed.prop_id - 1]
+            if not frames:
+                continue
+            frame = frames[int(self._prop_time * prop.fps) % len(frames)]
+            left, top, width, height = cache.prop_rects[index]
+            painter.drawPixmap(
+                QRectF(origin_x + left * size, origin_y + top * size, width * size, height * size),
+                frame,
+                QRectF(0, 0, frame.width(), frame.height()),
+            )
+
+    def _paint_player(self, painter: QPainter) -> None:
+        sprite, phase = self._current_sprite()
+        center = QPointF(self.width() / 2, self.height() / 2)
+        if sprite is None:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#f2c14e"))
+            painter.drawEllipse(center, 8, 5)
+            return
+        scale = self._display_height / max(1, self._body_height)
+        draw_w = sprite.width() * scale
+        draw_h = sprite.height() * scale
+        foot_pad = FOOT_PAD * scale
+        lift = self._jump_lift()
+        stride = self._stride_lift(phase)
+        left = center.x() - draw_w / 2
+        top = center.y() - (draw_h - foot_pad) - (lift + stride) * self._display_height
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 70))
+        painter.drawEllipse(center, draw_w * 0.18, max(2.0, draw_h * 0.04))
+        painter.drawPixmap(QRectF(left, top, draw_w, draw_h), sprite, QRectF(0, 0, sprite.width(), sprite.height()))
+
+    def _paint_npc(
+        self,
+        painter: QPainter,
+        cache: _MapCache,
+        actor: _NpcActor,
+        origin_x: float,
+        origin_y: float,
+        size: int,
+    ) -> None:
+        game_map = cache.game_map
+        if actor.def_index < 0 or actor.def_index >= len(game_map.npc_defs):
+            return
+        npc = game_map.npc_defs[actor.def_index]
+        sprite = self._npc_sprite(cache, actor)
+        if sprite is None:
+            return
+        draw_w = max(1.0, float(npc.picture_width) * size)
+        draw_h = max(1.0, float(npc.picture_height) * size)
+        sizes = cache.npc_sizes[actor.def_index] if actor.def_index < len(cache.npc_sizes) else []
+        shared = npc_shared_scale(draw_w, draw_h, sizes) if sizes else None
+        content = cache.npc_content.get(int(sprite.cacheKey()))
+        if content is None:
+            content = _pixmap_opaque_bounds(sprite)
+            cache.npc_content[int(sprite.cacheKey())] = content
+        if content is None or content.width() <= 0 or content.height() <= 0:
+            left, top, out_w, out_h = npc_content_dest(
+                origin_x + actor.x, origin_y + actor.y, draw_w, draw_h, draw_w, draw_h, scale=shared
+            )
+            painter.drawPixmap(QRectF(left, top, out_w, out_h), sprite, QRectF(0, 0, sprite.width(), sprite.height()))
+            return
+        left, top, out_w, out_h = npc_content_dest(
+            origin_x + actor.x,
+            origin_y + actor.y,
+            draw_w,
+            draw_h,
+            content.width(),
+            content.height(),
+            scale=shared,
+        )
+        painter.drawPixmap(
+            QRectF(left, top, out_w, out_h),
+            sprite,
+            content,
+        )
+
+    def _paint_talk(self, painter: QPainter) -> None:
+        talk = self._talk
+        if talk is None:
+            return
+        box = QRectF(24, self.height() - 150, self.width() - 48, 110)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 20, 28, 220))
+        painter.drawRoundedRect(box, 10, 10)
+        text_left = box.left() + 16
+        if talk.face is not None:
+            face_size = 72
+            painter.drawPixmap(
+                QRectF(box.left() + 12, box.top() + 18, face_size, face_size),
+                talk.face,
+                QRectF(0, 0, talk.face.width(), talk.face.height()),
+            )
+            text_left = box.left() + 100
+        painter.setPen(QColor("#f5f5f5"))
+        font = QFont(painter.font())
+        font.setPointSize(11)
+        painter.setFont(font)
+        line = talk.lines[talk.line_index] if talk.lines else ""
+        painter.drawText(
+            QRectF(text_left, box.top() + 18, box.right() - text_left - 16, box.height() - 36),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
+            line,
+        )
+
+    def _tick(self) -> None:
+        now = time.perf_counter()
+        dt = min(0.05, now - self._last)
+        self._last = now
+        if self._talk is not None:
+            self._prop_time += dt
+            self._update_talk_hint()
+            self.update()
+            return
+        if self._combat_time is not None:
+            self._combat_time += dt
+            if self._combat_time >= ATTACK_SECONDS:
+                self._combat_kind = None
+                self._combat_time = None
+            self._prop_time += dt
+            self._tick_npcs(dt)
+            self._update_talk_hint()
+            self.update()
+            return
+        dx, dy = input_axes(_held_names(self._held))
+        vx, vy = move_vector(dx, dy)
+        moving = vx != 0 or vy != 0
+        self._moving = moving
+        if self._jump_time is not None:
+            self._jump_time += dt
+            if self._jump_time >= JUMP_SECONDS:
+                self._jump_time = None
+        if moving:
+            self._emote = None
+            facing = facing_code(vx, vy, self._count)
+            if facing:
+                self._facing = facing
+            speed = self._speed * (RUN_SPEED if self._running else 1.0)
+            self._move(vx * speed * dt, vy * speed * dt)
+            self._travel += speed * dt
+            self._check_transfer()
+        elif self._emote:
+            self._emote_time += dt
+        else:
+            self._maybe_release_transfer_lock()
+        self._prop_time += dt
+        self._tick_npcs(dt)
+        self._update_talk_hint()
+        self.update()
+
+    def _check_transfer(self) -> None:
+        world = self._world
+        cache = self._cache
+        if world is None or cache is None or self._transfer_lock:
+            return
+        size = cache.game_map.tile_size
+        cell_x = int(self._position.x() // size)
+        cell_y = int(self._position.y() // size)
+        transfer = world.transfer_at(self._map_name, cell_x, cell_y)
+        if transfer is None:
+            return
+        self.enter_map(
+            transfer.to_map,
+            cell_x=transfer.to_x,
+            cell_y=transfer.to_y,
+            facing=transfer.facing,
+        )
+
+    def _maybe_release_transfer_lock(self) -> None:
+        if not self._transfer_lock or self._cache is None or self._world is None:
+            return
+        size = self._cache.game_map.tile_size
+        cell_x = int(self._position.x() // size)
+        cell_y = int(self._position.y() // size)
+        if self._world.transfer_at(self._map_name, cell_x, cell_y) is None:
+            self._transfer_lock = False
+
+    def _move(self, dx: float, dy: float) -> None:
+        cache = self._cache
+        if cache is None:
+            self._position += QPointF(dx, dy)
+            return
+        next_x = self._position.x() + dx
+        next_y = self._position.y() + dy
+        if self._can_player_occupy(next_x, next_y):
+            self._position = QPointF(next_x, next_y)
+        elif self._can_player_occupy(next_x, self._position.y()):
+            self._position.setX(next_x)
+        elif self._can_player_occupy(self._position.x(), next_y):
+            self._position.setY(next_y)
+
+    def _tick_npcs(self, dt: float) -> None:
+        cache = self._cache
+        if cache is None or not self._actors:
+            return
+        game_map = cache.game_map
+        size = game_map.tile_size
+        view = QRectF(
+            self._position.x() - self.width() / 2 - NPC_AI_MARGIN * size,
+            self._position.y() - self.height() / 2 - NPC_AI_MARGIN * size,
+            self.width() + NPC_AI_MARGIN * size * 2,
+            self.height() + NPC_AI_MARGIN * size * 2,
+        )
+        player = self._position
+        for actor in self._actors:
+            actor.active = view.contains(QPointF(actor.x, actor.y))
+            if not actor.active:
+                actor.moving = False
+                continue
+            if actor.def_index < 0 or actor.def_index >= len(game_map.npc_defs):
+                continue
+            npc = game_map.npc_defs[actor.def_index]
+            vx, vy = self._npc_desired_velocity(actor, npc, player.x(), player.y(), size, dt=dt)
+            if vx == 0 and vy == 0:
+                actor.moving = False
+                continue
+            speed = NPC_BASE_SPEED * max(0.25, float(npc.speed or 1.0))
+            moved = self._try_npc_move(actor, vx * speed * dt, vy * speed * dt)
+            actor.moving = moved
+            if moved:
+                facing = facing_code(vx, vy, 4)
+                if facing:
+                    actor.facing = facing
+                actor.travel += speed * dt
+            elif (npc.behavior or "").strip() == BEHAVIOR_WANDER:
+                actor.retarget_in = min(actor.retarget_in, 0.15)
+
+    def _npc_desired_velocity(
+        self,
+        actor: _NpcActor,
+        npc: MapNpcDef,
+        player_x: float,
+        player_y: float,
+        tile: int,
+        *,
+        dt: float,
+    ) -> tuple[float, float]:
+        behavior = (npc.behavior or BEHAVIOR_WANDER).strip() or BEHAVIOR_WANDER
+        dx = player_x - actor.x
+        dy = player_y - actor.y
+        dist = math.hypot(dx, dy)
+        if behavior == BEHAVIOR_IDLE:
+            return 0.0, 0.0
+        if behavior == BEHAVIOR_APPROACH:
+            stop = max(NPC_APPROACH_STOP * tile, (PLAYER_RADIUS + NPC_RADIUS) * tile + 2.0)
+            if dist <= stop or dist < 1e-3:
+                return 0.0, 0.0
+            return dx / dist, dy / dist
+        if behavior == BEHAVIOR_FLEE:
+            radius = NPC_FLEE_RADIUS * tile
+            if dist >= radius or dist < 1e-3:
+                return 0.0, 0.0
+            return -dx / dist, -dy / dist
+        actor.retarget_in -= dt
+        if actor.retarget_in <= 0:
+            actor.retarget_in = random.uniform(0.8, 2.4)
+            if random.random() < 0.35:
+                actor.wander_vx = 0.0
+                actor.wander_vy = 0.0
+            else:
+                angle = random.uniform(0, math.tau)
+                actor.wander_vx = math.cos(angle)
+                actor.wander_vy = math.sin(angle)
+        return actor.wander_vx, actor.wander_vy
+
+    def _try_npc_move(self, actor: _NpcActor, dx: float, dy: float) -> bool:
+        next_x = actor.x + dx
+        next_y = actor.y + dy
+        if self._can_npc_occupy(actor, next_x, next_y):
+            actor.x = next_x
+            actor.y = next_y
+            return True
+        if abs(dx) > abs(dy):
+            if self._can_npc_occupy(actor, next_x, actor.y):
+                actor.x = next_x
+                return True
+            if self._can_npc_occupy(actor, actor.x, next_y):
+                actor.y = next_y
+                return True
+        else:
+            if self._can_npc_occupy(actor, actor.x, next_y):
+                actor.y = next_y
+                return True
+            if self._can_npc_occupy(actor, next_x, actor.y):
+                actor.x = next_x
+                return True
+        return False
+
+    def _can_player_occupy(self, x: float, y: float) -> bool:
+        cache = self._cache
+        if cache is None or not cache.game_map.can_stand(x, y):
+            return False
+        return not self._hits_npc(x, y, self._player_radius())
+
+    def _can_npc_occupy(self, actor: _NpcActor, x: float, y: float) -> bool:
+        cache = self._cache
+        if cache is None or not cache.game_map.can_stand(x, y):
+            return False
+        radius = self._npc_radius()
+        if math.hypot(x - self._position.x(), y - self._position.y()) < radius + self._player_radius():
+            return False
+        for other in self._actors:
+            if other is actor:
+                continue
+            if math.hypot(x - other.x, y - other.y) < radius * 2:
+                return False
+        return True
+
+    def _hits_npc(self, x: float, y: float, radius: float) -> bool:
+        gap = radius + self._npc_radius()
+        for actor in self._actors:
+            if math.hypot(x - actor.x, y - actor.y) < gap:
+                return True
+        return False
+
+    def _player_radius(self) -> float:
+        tile = self._cache.game_map.tile_size if self._cache else 48
+        return tile * PLAYER_RADIUS
+
+    def _npc_radius(self) -> float:
+        tile = self._cache.game_map.tile_size if self._cache else 48
+        return tile * NPC_RADIUS
+
+    def _separate_overlaps(self) -> None:
+        cache = self._cache
+        if cache is None:
+            return
+        tile = float(cache.game_map.tile_size)
+        min_gap = self._player_radius() + self._npc_radius()
+        for actor in self._actors:
+            dx = actor.x - self._position.x()
+            dy = actor.y - self._position.y()
+            dist = math.hypot(dx, dy)
+            if dist >= min_gap:
+                continue
+            if dist < 1e-6:
+                dx, dy, dist = tile, 0.0, tile
+            push = (min_gap - dist) / dist
+            nx = actor.x + dx * push
+            ny = actor.y + dy * push
+            if self._can_npc_occupy(actor, nx, ny):
+                actor.x, actor.y = nx, ny
+
+    def _npc_sprite(self, cache: _MapCache, actor: _NpcActor) -> QPixmap | None:
+        idle = cache.npc_idle[actor.def_index] if actor.def_index < len(cache.npc_idle) else {}
+        walk = cache.npc_walk[actor.def_index] if actor.def_index < len(cache.npc_walk) else {}
+        if actor.moving and actor.facing in walk and walk[actor.facing]:
+            frames = walk[actor.facing]
+            cycle = max(24.0, self._display_height * NPC_CYCLE_RATIO)
+            phase = int(actor.travel / cycle * len(frames)) % len(frames)
+            return frames[phase]
+        return idle.get(actor.facing) or idle.get("S") or (next(iter(idle.values())) if idle else None)
+
+    def _nearest_npc(self, radius: float) -> _NpcActor | None:
+        best: _NpcActor | None = None
+        best_dist = radius
+        px = self._position.x()
+        py = self._position.y()
+        for actor in self._actors:
+            dist = math.hypot(actor.x - px, actor.y - py)
+            if dist < best_dist:
+                best = actor
+                best_dist = dist
+        return best
+
+    def _interact(self) -> None:
+        cache = self._cache
+        if cache is None:
+            return
+        if self._talk is not None:
+            self._talk.line_index += 1
+            if self._talk.line_index >= len(self._talk.lines):
+                self._talk = None
+            self.update()
+            return
+        actor = self._nearest_npc(NPC_TALK_RADIUS * cache.game_map.tile_size)
+        if actor is None:
+            return
+        npc = cache.game_map.npc_defs[actor.def_index]
+        lines = []
+        if self._world is not None:
+            lines = self._world.dialogue_for(self._map_name, actor.placement_uid)
+        if not lines:
+            lines = _default_talk_lines(npc)
+        face = cache.npc_faces[actor.def_index] if actor.def_index < len(cache.npc_faces) else None
+        self._talk = _TalkState(
+            def_index=actor.def_index,
+            placement_uid=actor.placement_uid,
+            name=npc.name or "NPC",
+            lines=lines,
+            face=face,
+        )
+        facing = facing_code(self._position.x() - actor.x, self._position.y() - actor.y, 4)
+        if facing:
+            actor.facing = facing
+        actor.moving = False
+        self.update()
+
+    def _update_talk_hint(self) -> None:
+        cache = self._cache
+        if cache is None or self._talk is not None:
+            self._talk_hint = ""
+            return
+        actor = self._nearest_npc(NPC_TALK_RADIUS * cache.game_map.tile_size)
+        if actor is None:
+            self._talk_hint = ""
+            return
+        npc = cache.game_map.npc_defs[actor.def_index]
+        self._talk_hint = f"[E] {npc.name or 'NPC'}와 대화"
+
+    def _toggle_action(self, action_id: str) -> None:
+        if action_id not in self._action_frames:
+            return
+        if self._emote == action_id:
+            self._emote = None
+            self._emote_time = 0.0
+        else:
+            self._emote = action_id
+            self._emote_time = 0.0
+            self._facing = "S"
+        self.update()
+
+    def _jump(self) -> None:
+        if self._jump_time is not None or self._combat_time is not None or not self._idle:
+            return
+        self._jump_time = 0.0
+        self._emote = None
+        self.update()
+
+    def _play_attack(self, kind: str) -> None:
+        clips = self._attack if kind == "attack" else self._special if kind == "special" else {}
+        if self._combat_time is not None or self._jump_time is not None:
+            return
+        if self._combat_clip_facing(clips) is None:
+            return
+        self._combat_kind = kind
+        self._combat_time = 0.0
+        self._emote = None
+        self._running = False
+        self._held.clear()
+        self._moving = False
+        self.update()
+
+    def _current_sprite(self) -> tuple[QPixmap | None, int]:
+        combat_code = self._combat_clip_facing(self._combat_clips())
+        if self._combat_time is not None and combat_code is not None:
+            phase = self._combat_phase()
+            return self._combat_clips()[combat_code][phase], phase
+        if self._jump_time is not None and self._facing in self._jump:
+            return self._jump[self._facing][self._jump_phase()], self._jump_phase()
+        if self._emote and self._emote in self._action_frames and not self._moving:
+            frames = self._action_frames[self._emote]
+            phase = int(self._emote_time * 8) % len(frames)
+            return frames[phase], phase
+        if self._moving and self._running and self._facing in self._run:
+            frames = self._run[self._facing]
+            cycle = max(36.0, self._display_height * RUN_CYCLE_RATIO)
+            phase = int(self._travel / cycle * len(frames)) % len(frames)
+            return frames[phase], phase
+        if self._moving and self._facing in self._walk:
+            frames = self._walk[self._facing]
+            cycle = max(24.0, self._display_height * CYCLE_LENGTH_RATIO)
+            phase = int(self._travel / cycle * len(frames)) % len(frames)
+            return frames[phase], phase
+        return self._idle.get(self._facing), 0
+
+    def _combat_clips(self) -> dict[str, list[QPixmap]]:
+        if self._combat_kind == "attack":
+            return self._attack
+        if self._combat_kind == "special":
+            return self._special
+        return {}
+
+    def _combat_clip_facing(self, clips: dict[str, list[QPixmap]]) -> str | None:
+        if self._facing in clips:
+            return self._facing
+        mapped = combat_facing(self._facing)
+        return mapped if mapped in clips else None
+
+    def _combat_phase(self) -> int:
+        code = self._combat_clip_facing(self._combat_clips())
+        frames = self._combat_clips().get(code or "") or []
+        if not frames or self._combat_time is None:
+            return 0
+        return int(min(0.999, self._combat_time / ATTACK_SECONDS) * len(frames))
+
+    def _jump_phase(self) -> int:
+        if self._jump_time is None:
+            return 0
+        elapsed = self._jump_time
+        if elapsed < JUMP_CROUCH:
+            return 0
+        if elapsed >= JUMP_SECONDS - JUMP_LANDING:
+            return 3
+        airborne = (elapsed - JUMP_CROUCH) / (JUMP_SECONDS - JUMP_CROUCH - JUMP_LANDING)
+        return 1 if airborne < 0.4 else 2
+
+    def _jump_lift(self) -> float:
+        if self._jump_time is None:
+            return 0.0
+        air = JUMP_SECONDS - JUMP_CROUCH - JUMP_LANDING
+        progress = (self._jump_time - JUMP_CROUCH) / air
+        if progress <= 0 or progress >= 1:
+            return 0.0
+        return JUMP_HEIGHT_RATIO * 4 * progress * (1 - progress)
+
+    def _stride_lift(self, phase: int) -> float:
+        if self._combat_time is not None or self._jump_time is not None or not (self._moving and self._running):
+            return 0.0
+        lifts = self._run_lift.get(self._facing)
+        if not lifts or self._facing not in self._run:
+            return 0.0
+        return lifts[phase % len(lifts)]
+
+
+class GameWindow(QMainWindow):
+    def __init__(self, world: WorldData, *, world_name: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"게임 테스트 · {world.name or world_name}")
+        self.resize(960, 640)
+        self._world = world
+        self._world_name = world_name
+        self._canvas = GameCanvas(self)
+        self.setCentralWidget(self._canvas)
+        self._player = None
+        self._audio = None
+        self._current_music = ""
+        if QMediaPlayer is not None and QAudioOutput is not None:
+            self._player = QMediaPlayer(self)
+            self._audio = QAudioOutput(self)
+            self._player.setAudioOutput(self._audio)
+            self._audio.setVolume(0.55)
+        try:
+            if not world.protagonist.strip():
+                raise ValueError("주인공 캐릭터를 지정하세요.")
+            self._canvas.set_on_map_changed(self._on_map_changed)
+            self._canvas.set_protagonist(world.protagonist.strip())
+            self._canvas.set_world(world, world_name=world_name)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "게임 테스트", str(exc))
+            QTimer.singleShot(0, self.close)
+            return
+        self._canvas.setFocus()
+
+    def _on_map_changed(self, map_name: str) -> None:
+        relative = self._world.music_for(map_name)
+        if relative == self._current_music:
+            return
+        self._current_music = relative
+        if self._player is None:
+            return
+        if not relative:
+            self._player.stop()
+            return
+        path = resolve_music_path(self._world_name, relative)
+        if path is None:
+            self._player.stop()
+            return
+        self._player.setSource(QUrl.fromLocalFile(str(path)))
+        self._player.setLoops(QMediaPlayer.Loops.Infinite)
+        self._player.play()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._player is not None:
+            self._player.stop()
+        super().closeEvent(event)
+
+
+def _bake_map(game_map: GameMap) -> _MapCache:
+    size = game_map.tile_size
+    tile_pixmaps = [[_to_pixmap(tile) for tile in terrain.tiles] for terrain in game_map.terrains]
+    chunks: dict[tuple[int, int], QPixmap] = {}
+    for cy in range(0, (game_map.height + CHUNK - 1) // CHUNK):
+        for cx in range(0, (game_map.width + CHUNK - 1) // CHUNK):
+            cols = min(CHUNK, game_map.width - cx * CHUNK)
+            rows = min(CHUNK, game_map.height - cy * CHUNK)
+            if cols <= 0 or rows <= 0:
+                continue
+            image = QImage(cols * size, rows * size, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            for row in range(rows):
+                for col in range(cols):
+                    mx = cx * CHUNK + col
+                    my = cy * CHUNK + row
+                    for terrain_index, tile in game_map.cell_layers(mx, my):
+                        if terrain_index < 0 or terrain_index >= len(tile_pixmaps):
+                            continue
+                        frames = tile_pixmaps[terrain_index]
+                        if not 0 <= tile < len(frames):
+                            continue
+                        painter.drawPixmap(col * size, row * size, size, size, frames[tile])
+            painter.end()
+            chunks[(cx, cy)] = QPixmap.fromImage(image)
+
+    prop_frames: list[list[QPixmap]] = []
+    for prop in game_map.props:
+        pw, ph = prop.picture_size()
+        target_w = max(1, int(round(pw * size)))
+        target_h = max(1, int(round(ph * size)))
+        scaled = [_scaled_pixmap(_to_pixmap(frame), target_w, target_h) for frame in prop.frames]
+        prop_frames.append(scaled)
+
+    prop_rects: list[tuple[float, float, float, float]] = []
+    for placed in game_map.placements:
+        prop = game_map.props[placed.prop_id - 1] if 0 < placed.prop_id <= len(game_map.props) else None
+        if prop is None:
+            prop_rects.append((0.0, 0.0, 0.0, 0.0))
+        else:
+            prop_rects.append(game_map.picture_rect(placed.x, placed.y, prop))
+
+    npc_idle: list[dict[str, QPixmap]] = []
+    npc_walk: list[dict[str, list[QPixmap]]] = []
+    npc_sizes: list[list[tuple[float, float]]] = []
+    npc_faces: list[QPixmap | None] = []
+    npc_content: dict[int, QRectF | None] = {}
+    for npc in game_map.npc_defs:
+        draw_w = max(1, int(round(float(npc.picture_width) * size)))
+        draw_h = max(1, int(round(float(npc.picture_height) * size)))
+        idle_pix: dict[str, QPixmap] = {}
+        sizes: list[tuple[float, float]] = []
+        for code, image in npc.idle.items():
+            pix = _to_pixmap(image)
+            bounds = _pixmap_opaque_bounds(pix)
+            if bounds is not None:
+                sizes.append((bounds.width(), bounds.height()))
+                npc_content[int(pix.cacheKey())] = bounds
+            idle_pix[code] = pix
+        walk_pix: dict[str, list[QPixmap]] = {}
+        for code, frames in npc.walk.items():
+            built: list[QPixmap] = []
+            for image in frames:
+                pix = _to_pixmap(image)
+                bounds = _pixmap_opaque_bounds(pix)
+                if bounds is not None:
+                    sizes.append((bounds.width(), bounds.height()))
+                    npc_content[int(pix.cacheKey())] = bounds
+                built.append(pix)
+            walk_pix[code] = built
+        shared = npc_shared_scale(float(draw_w), float(draw_h), sizes) if sizes else 1.0
+        # Keep original pixmaps; shared scale is applied at draw time like the field.
+        del shared
+        npc_idle.append(idle_pix)
+        npc_walk.append(walk_pix)
+        npc_sizes.append(sizes)
+        face = npc.dialogue_face
+        if face is None and "S" in npc.idle:
+            face = make_dialogue_face(npc.idle["S"], "upper_body")
+        npc_faces.append(_to_pixmap(face) if face is not None else None)
+
+    return _MapCache(
+        game_map=game_map,
+        chunks=chunks,
+        prop_frames=prop_frames,
+        prop_rects=prop_rects,
+        npc_idle=npc_idle,
+        npc_walk=npc_walk,
+        npc_sizes=npc_sizes,
+        npc_faces=npc_faces,
+        npc_content=npc_content,
+    )
+
+
+def render_map_overview(game_map: GameMap, *, max_side: int = 480) -> QPixmap:
+    """Small top-down preview for the world editor (not used in the game loop)."""
+    size = max(4, min(24, max_side // max(game_map.width, game_map.height)))
+    width = game_map.width * size
+    height = game_map.height * size
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(QColor("#1b1b1e"))
+    tile_pixmaps = [
+        [tile.resize((size, size), Image.Resampling.BILINEAR) for tile in terrain.tiles]
+        for terrain in game_map.terrains
+    ]
+    painter = QPainter(image)
+    for y in range(game_map.height):
+        for x in range(game_map.width):
+            for terrain_index, tile in game_map.cell_layers(x, y):
+                if terrain_index < 0 or terrain_index >= len(tile_pixmaps):
+                    continue
+                frames = tile_pixmaps[terrain_index]
+                if not 0 <= tile < len(frames):
+                    continue
+                painter.drawPixmap(x * size, y * size, _to_pixmap(frames[tile]))
+            if game_map.collision[y * game_map.width + x] == 1 and not game_map.cell_layers(x, y):
+                painter.fillRect(x * size, y * size, size, size, QColor(40, 40, 48))
+    for placed in game_map.npc_placements:
+        painter.fillRect(placed.x * size + 1, placed.y * size + 1, max(2, size - 2), max(2, size - 2), QColor("#6ec6ff"))
+    painter.end()
+    return QPixmap.fromImage(image)
+
+
+def _player_pixmaps(idle, motions, actions):
+    matched_idle, matched_motions, matched_actions, cell, body_height = match_motions(idle, motions, actions)
+    if not matched_idle and not matched_motions and not matched_actions:
+        return {}, {}, {}, (1, 1), 1, {}
+    run_lift = {
+        code: run_lifts(frames, body_height)
+        for code, frames in (matched_motions.get("run") or {}).items()
+    }
+    idle_pix = {code: _to_pixmap(image) for code, image in matched_idle.items()}
+    moving = {
+        kind: {code: [_to_pixmap(frame) for frame in frames] for code, frames in clips.items()}
+        for kind, clips in matched_motions.items()
+    }
+    action_pix = {action: [_to_pixmap(frame) for frame in frames] for action, frames in matched_actions.items()}
+    return idle_pix, moving, action_pix, cell, body_height, run_lift
+
+
+def _default_talk_lines(npc: MapNpcDef) -> list[str]:
+    name = npc.name or "NPC"
+    behavior = (npc.behavior or BEHAVIOR_WANDER).strip() or BEHAVIOR_WANDER
+    if behavior == BEHAVIOR_APPROACH:
+        return [f"{name}: 어서 와요!", "무슨 일이 있으면 말해 주세요.", "(대화를 마칩니다.)"]
+    if behavior == BEHAVIOR_FLEE:
+        return [f"{name}: 잠깐… 너무 가깝지 않아요?", "조금만 떨어져 주세요.", "(대화를 마칩니다.)"]
+    if behavior == BEHAVIOR_IDLE:
+        return [f"{name}: 여기서 자리를 지키고 있어요.", "(대화를 마칩니다.)"]
+    return [f"{name}: 안녕하세요!", "주변을 둘러보는 중이에요.", "(대화를 마칩니다.)"]
+
+
+def _held_names(held: set[int]) -> set[str]:
+    return {DIRECTION_KEYS[key] for key in held if key in DIRECTION_KEYS}
+
+
+def _to_pixmap(image: Image.Image) -> QPixmap:
+    rgba = image.convert("RGBA")
+    data = rgba.tobytes("raw", "RGBA")
+    qimage = QImage(data, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888)
+    return QPixmap.fromImage(qimage.copy())
+
+
+def _scaled_pixmap(pixmap: QPixmap, width: int, height: int) -> QPixmap:
+    if pixmap.width() == width and pixmap.height() == height:
+        return pixmap
+    return pixmap.scaled(
+        width,
+        height,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+
+
+def _pixmap_opaque_bounds(pixmap: QPixmap, *, alpha: int = 16) -> QRectF | None:
+    image = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    width, height = image.width(), image.height()
+    left, top, right, bottom = width, height, -1, -1
+    for y in range(height):
+        for x in range(width):
+            if image.pixelColor(x, y).alpha() >= alpha:
+                left = min(left, x)
+                top = min(top, y)
+                right = max(right, x)
+                bottom = max(bottom, y)
+    if right < left or bottom < top:
+        return None
+    return QRectF(left, top, right - left + 1, bottom - top + 1)

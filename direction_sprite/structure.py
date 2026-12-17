@@ -12,12 +12,22 @@ from PIL import Image, ImageDraw
 
 from direction_sprite.config import AppConfig
 from direction_sprite.openai_client import edit_character_sheet
-from direction_sprite.sheet import remove_edge_background, slice_equal_grid
+from direction_sprite.sheet import place_rgba, remove_edge_background, slice_equal_grid, solidify_alpha
 
 ATLAS_SIZE = 1024
 FRAME_CHOICES = (1, 2, 4)
-MAX_FOOTPRINT = 6
-DEFAULT_SIZE_PERCENT = 70
+MAX_FOOTPRINT = 8
+MIN_PICTURE = 0.25
+MAX_PICTURE = 16.0
+GUIDE_FILL = 0.94
+FIT_HEIGHT = "height"
+FIT_WIDTH = "width"
+FIT_CONTAIN = "contain"
+FIT_LABELS = (
+    (FIT_CONTAIN, "가로·높이 안에 맞춤"),
+    (FIT_HEIGHT, "높이에 맞춤"),
+    (FIT_WIDTH, "가로에 맞춤"),
+)
 BLOCK_BASE = "base"
 BLOCK_ALL = "all"
 BLOCK_NONE = "none"
@@ -26,7 +36,29 @@ BLOCK_LABELS = (
     (BLOCK_ALL, "그림 전체 막음"),
     (BLOCK_NONE, "지나갈 수 있음"),
 )
-DEFAULT_STYLE = "부드러운 탑다운 게임 일러스트. 조명은 위에서 고르게 비추고 그림자는 짧다."
+DEFAULT_STYLE = "부드러운 게임 일러스트. 조명은 약간 위에서 비추고 그림자는 짧다."
+DEFAULT_CAMERA = "side"
+# Same three viewpoints as characters, worded for props so depth matches the sprite sheet.
+STRUCTURE_CAMERAS: dict[str, tuple[str, str]] = {
+    "side": (
+        "측면 (눈높이)",
+        "Use one fixed orthographic camera at a mild elevated eye level, about 25 degrees above the "
+        "horizon — the same depth cues as a classic 2D RPG character turnaround. "
+        "Show the object's front face clearly; tall objects must read as upright sprites standing on "
+        "the ground line, not as a flat roof plan. "
+        "Do not use a bird's-eye or straight-down view. No perspective foreshortening.",
+    ),
+    "topdown": (
+        "탑다운",
+        "Use one fixed high-angle top-down RPG camera, like a classic overhead adventure prop. "
+        "The camera pitch is identical in every cell. Keep the object readable from above.",
+    ),
+    "iso": (
+        "아이소메트릭",
+        "Use one fixed orthographic 2:1 isometric game camera for every cell. "
+        "Keep the same isometric axes; do not switch to a flat side view or a bird's-eye roof plan.",
+    ),
+}
 _GUIDE = (180, 190, 200, 255)
 
 
@@ -41,7 +73,24 @@ class StructureSettings:
     block_mode: str
     style: str
     blocked: list[bool] = field(default_factory=list)
-    size_percent: int = DEFAULT_SIZE_PERCENT
+    picture_width: float = 1.0
+    picture_height: float = 2.0
+    fit: str = FIT_CONTAIN
+    camera: str = DEFAULT_CAMERA
+
+
+def structure_camera_prompt(camera: str) -> str:
+    try:
+        return STRUCTURE_CAMERAS[camera][1]
+    except KeyError as exc:
+        raise ValueError("구조물 시점을 선택하세요.") from exc
+
+
+def structure_camera_label(camera: str) -> str:
+    try:
+        return STRUCTURE_CAMERAS[camera][0]
+    except KeyError as exc:
+        raise ValueError("구조물 시점을 선택하세요.") from exc
 
 
 @dataclass
@@ -60,20 +109,25 @@ def frame_grid(count: int) -> tuple[int, int]:
     return 1, 1
 
 
-def footprint_box(cell_w: int, cell_h: int, tiles_w: int, tiles_h: int) -> tuple[int, int, int, int]:
-    """Bottom-centered rectangle with the footprint's aspect ratio."""
-    tiles_w = max(1, tiles_w)
-    tiles_h = max(1, tiles_h)
-    if cell_w * tiles_h > cell_h * tiles_w:
-        box_h = cell_h
-        box_w = max(1, int(round(cell_h * tiles_w / tiles_h)))
+def clamp_picture(value: float) -> float:
+    return round(min(MAX_PICTURE, max(MIN_PICTURE, float(value))), 2)
+
+
+def picture_box(cell_w: int, cell_h: int, picture_w: float, picture_h: float) -> tuple[int, int, int, int]:
+    """Bottom-centered rectangle with the picture's aspect, filling most of one cell."""
+    usable_w = cell_w * GUIDE_FILL
+    usable_h = cell_h * GUIDE_FILL
+    ratio = clamp_picture(picture_w) / clamp_picture(picture_h)
+    if usable_w / usable_h > ratio:
+        box_h = usable_h
+        box_w = usable_h * ratio
     else:
-        box_w = cell_w
-        box_h = max(1, int(round(cell_w * tiles_h / tiles_w)))
-    box_w = min(cell_w, box_w)
-    box_h = min(cell_h, box_h)
+        box_w = usable_w
+        box_h = usable_w / ratio
+    box_w = max(8, int(round(box_w)))
+    box_h = max(8, int(round(box_h)))
     left = (cell_w - box_w) // 2
-    top = cell_h - box_h
+    top = cell_h - box_h - int(cell_h * (1 - GUIDE_FILL) / 2)
     return left, top, box_w, box_h
 
 
@@ -85,14 +139,13 @@ def render_guide(settings: StructureSettings) -> Image.Image:
     cell_h = ATLAS_SIZE // rows
     for row in range(rows):
         for col in range(cols):
-            left, top, box_w, box_h = footprint_box(
-                cell_w, cell_h, settings.width_tiles, settings.height_tiles
+            left, top, box_w, box_h = picture_box(
+                cell_w, cell_h, settings.picture_width, settings.picture_height
             )
             origin_x = col * cell_w + left
             origin_y = row * cell_h + top
             rect = (origin_x, origin_y, origin_x + box_w - 1, origin_y + box_h - 1)
             _draw_max_bounds(draw, rect)
-            _draw_target_box(draw, rect, settings.size_percent)
     return image
 
 
@@ -113,40 +166,29 @@ def _draw_max_bounds(draw: ImageDraw.ImageDraw, rect: tuple[int, int, int, int])
         draw.line((*corner, *end), fill=_GUIDE, width=2)
 
 
-def _draw_target_box(draw: ImageDraw.ImageDraw, rect: tuple[int, int, int, int], size_percent: int) -> None:
-    """Bottom-centered box at the requested share of the footprint."""
-    left, top, right, bottom = rect
-    percent = clamp_size_percent(size_percent) / 100
-    box_w = max(1, right - left)
-    box_h = max(1, bottom - top)
-    inner_w = max(8, int(round(box_w * percent)))
-    inner_h = max(8, int(round(box_h * percent)))
-    inner_left = left + (box_w - inner_w) // 2
-    inner_top = bottom - inner_h
-    draw.rectangle((inner_left, inner_top, inner_left + inner_w, inner_top + inner_h), outline=_GUIDE)
-
-
-def clamp_size_percent(value: int) -> int:
-    return min(100, max(30, int(value)))
-
-
 def build_structure_prompt(settings: StructureSettings, *, has_reference: bool) -> str:
     cols, rows = frame_grid(settings.frames)
     subject = settings.subject.strip() or "small tree"
+    picture_w = clamp_picture(settings.picture_width)
+    picture_h = clamp_picture(settings.picture_height)
+    camera = settings.camera if settings.camera in STRUCTURE_CAMERAS else DEFAULT_CAMERA
     lines = [
-        "Paint a single top-down game prop on a transparent background.",
+        "Paint a single RPG game prop on a transparent background.",
         f"The sheet is {cols} columns by {rows} rows. Every cell is the same size.",
-        "Use one fixed top-down orthographic game camera. No perspective.",
+        structure_camera_prompt(camera),
+        "Match the sense of depth used for standing character sprites in the same game: "
+        "the prop should look like it belongs next to those characters, not like a map icon "
+        "drawn from a steeper overhead angle.",
         "Each cell contains the same object at the same size.",
-        "The pale gray corner marks are the tile boundary, the largest area the object may use.",
-        "The inner pale rectangle is the target size. Match the object to that rectangle.",
-        f"The object should occupy about {clamp_size_percent(settings.size_percent)} percent of the tile area.",
-        "Keep its natural proportions. Do not draw it larger or smaller than the inner rectangle.",
-        "The base stands on the bottom line. Leave unused space transparent.",
+        "The pale gray corner marks and the heavy bottom line frame the picture area.",
+        "Draw the object large so it fills that area: the base sits on the bottom line, "
+        "and the object reaches the top marks or both side marks.",
+        f"The picture area is {picture_w:g} wide by {picture_h:g} tall in game tiles, "
+        f"standing on a ground footprint of {settings.width_tiles} by {settings.height_tiles} tiles.",
+        "Keep the object's natural proportions inside that area.",
         "Leave every pixel outside the corner marks fully transparent.",
-        "Do not draw the marks, the rectangle, a floor, dirt, grass, a cast shadow, text, or labels.",
+        "Do not draw the marks, the bottom line, a floor, dirt, grass, a cast shadow, text, or labels.",
         f"The object is: {subject}.",
-        f"The tile boundary is {settings.width_tiles} tiles across and {settings.height_tiles} tiles tall.",
         "The base stays on the same bottom line in every cell. The object does not slide, grow, or shrink.",
     ]
     if settings.frames == 1:
@@ -180,9 +222,14 @@ def generate_structure(
     settings.width_tiles = min(MAX_FOOTPRINT, max(1, int(settings.width_tiles)))
     settings.height_tiles = min(MAX_FOOTPRINT, max(1, int(settings.height_tiles)))
     settings.fps = min(8, max(2, int(settings.fps)))
-    settings.size_percent = clamp_size_percent(settings.size_percent)
+    settings.picture_width = clamp_picture(settings.picture_width)
+    settings.picture_height = clamp_picture(settings.picture_height)
+    if settings.fit not in {FIT_HEIGHT, FIT_WIDTH, FIT_CONTAIN}:
+        settings.fit = FIT_CONTAIN
     if settings.block_mode not in {BLOCK_BASE, BLOCK_ALL, BLOCK_NONE}:
         settings.block_mode = BLOCK_BASE
+    if settings.camera not in STRUCTURE_CAMERAS:
+        settings.camera = DEFAULT_CAMERA
     guide = render_guide(settings)
     output_dir = _make_dir(config)
     guide_path = output_dir / "guide.png"
@@ -240,43 +287,39 @@ def list_structures(output_dir: Path, limit: int = 15) -> list[Path]:
 
 
 def align_structure_frames(frames: list[Image.Image]) -> list[Image.Image]:
-    """Put every frame's base on the same bottom line and keep one shared height."""
+    """Put every frame on one canvas: shared scale, bottom line, base-anchored x.
+
+    Frames keep their native pixel scale until base-span fitting. Stretching every
+    cell to the first frame's size first would squash taller poses and make the
+    prop pulse.
+    """
     if not frames:
         return []
     box = frames[0].size
-    measured: list[tuple[Image.Image, tuple[int, int, int, int] | None]] = []
-    heights: list[int] = []
+    crops: list[Image.Image | None] = []
     for frame in frames:
         image = frame.convert("RGBA")
-        if image.size != box:
-            image = image.resize(box, Image.Resampling.LANCZOS)
         bbox = image.getbbox()
-        measured.append((image, bbox))
-        if bbox is not None:
-            heights.append(bbox[3] - bbox[1])
-    if not heights:
-        return [image for image, _bbox in measured]
-    target = sorted(heights)[len(heights) // 2]
-    target = max(1, min(target, box[1] - 2))
+        crops.append(None if bbox is None else image.crop(bbox))
+    fitted = _fit_structure_crops([crop for crop in crops if crop is not None])
+    if not fitted:
+        return [Image.new("RGBA", box, (0, 0, 0, 0)) for _ in frames]
+    canvas_w, canvas_h, center, anchors = _structure_canvas(fitted)
+    canvas_w = max(box[0], canvas_w)
+    canvas_h = max(box[1], canvas_h)
     aligned: list[Image.Image] = []
-    resample = Image.Resampling.NEAREST if max(box) <= 256 else Image.Resampling.LANCZOS
-    for image, bbox in measured:
-        canvas = Image.new("RGBA", box, (0, 0, 0, 0))
-        if bbox is None:
+    cursor = 0
+    for crop in crops:
+        canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+        if crop is None:
             aligned.append(canvas)
             continue
-        crop = image.crop(bbox)
-        scale = target / max(1, crop.height)
-        new_w = max(1, int(round(crop.width * scale)))
-        new_h = target
-        if new_w > box[0] - 2:
-            fit = (box[0] - 2) / new_w
-            new_w = max(1, int(round(new_w * fit)))
-            new_h = max(1, int(round(new_h * fit)))
-        resized = crop.resize((new_w, new_h), resample)
-        left = (box[0] - new_w) // 2
-        top = box[1] - new_h - 2
-        canvas.paste(resized, (left, max(0, top)), resized)
+        placed = fitted[cursor]
+        anchor = anchors[cursor]
+        cursor += 1
+        left = center - anchor
+        top = canvas_h - placed.height - 2
+        place_rgba(canvas, placed, (left, max(0, top)))
         aligned.append(canvas)
     return aligned
 
@@ -335,86 +378,171 @@ def remap_blocked(
 
 
 def frames_from_sheet(sheet: Image.Image, settings: StructureSettings) -> list[Image.Image]:
-    """Scale every frame so the object occupies the requested share of the footprint."""
+    """Cut the painted object out of every cell, trimmed to the object itself."""
     cols, rows = frame_grid(settings.frames)
-    cells = slice_equal_grid(sheet, cols, rows)
-    _left, _top, box_w, box_h = footprint_box(
-        cells[0].width, cells[0].height, settings.width_tiles, settings.height_tiles
-    )
     cleaned: list[Image.Image] = []
-    boxes: list[tuple[int, int, int, int] | None] = []
-    for cell in cells:
+    for cell in slice_equal_grid(sheet, cols, rows):
         image, _changed = remove_edge_background(cell.convert("RGBA"), 32)
-        cleaned.append(image)
-        boxes.append(image.getbbox())
-    limit_w = max(1, box_w - 4)
-    limit_h = max(1, box_h - 4)
-    fits = [
-        min(limit_w / max(1, bbox[2] - bbox[0]), limit_h / max(1, bbox[3] - bbox[1]))
-        for bbox in boxes
-        if bbox is not None
-    ]
-    portion = clamp_size_percent(settings.size_percent) / 100
-    if fits:
-        ordered = sorted(fits)
-        scale = min(ordered[len(ordered) // 2] * portion, min(fits))
-    else:
-        scale = 1.0
-    resample = Image.Resampling.NEAREST if max(box_w, box_h) <= 256 else Image.Resampling.LANCZOS
-    frames: list[Image.Image] = []
-    for image, bbox in zip(cleaned, boxes):
-        canvas = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
-        if bbox is None:
-            frames.append(canvas)
-            continue
-        crop = image.crop(bbox)
-        resized = crop.resize(
-            (max(1, int(round(crop.width * scale))), max(1, int(round(crop.height * scale)))),
-            resample,
-        )
-        left = (box_w - resized.width) // 2
-        top = box_h - resized.height - 2
-        canvas.paste(resized, (left, max(0, top)), resized)
-        frames.append(canvas)
-    return frames
+        cleaned.append(solidify_alpha(image))
+    return tighten_frames(cleaned)
 
 
-def content_scale_limit(frames: list[Image.Image]) -> float:
-    """Largest multiplier that still keeps every frame inside its own canvas."""
-    limits: list[float] = []
-    for frame in frames:
-        bbox = frame.getbbox()
-        if bbox is None:
-            continue
-        width = max(1, bbox[2] - bbox[0])
-        height = max(1, bbox[3] - bbox[1])
-        box_w, box_h = frame.size
-        limits.append(min((box_w - 4) / width, (box_h - 4) / height))
-    return min(limits) if limits else 1.0
+def tighten_frames(frames: list[Image.Image]) -> list[Image.Image]:
+    """Trim every frame to the object and share one canvas.
 
-
-def scale_structure_frames(frames: list[Image.Image], scale: float) -> list[Image.Image]:
-    """Resize the painted object inside each frame. The base stays on the bottom."""
-    if not frames:
-        return []
-    scale = min(max(0.3, float(scale)), content_scale_limit(frames))
-    scaled: list[Image.Image] = []
+    Scale is locked to the object's base width, not the outer silhouette height,
+    so a taller flame or branch only adds empty room on the shared canvas instead
+    of shrinking the whole prop. Placement is bottom-aligned and base-anchored.
+    """
+    crops: list[Image.Image] = []
     for frame in frames:
         image = frame.convert("RGBA")
-        canvas = Image.new("RGBA", image.size, (0, 0, 0, 0))
         bbox = image.getbbox()
-        if bbox is None:
-            scaled.append(canvas)
+        if bbox is not None:
+            crops.append(image.crop(bbox))
+    if not crops:
+        return [frame.convert("RGBA") for frame in frames]
+    fitted = _fit_structure_crops(crops)
+    canvas_w, canvas_h, center, anchors = _structure_canvas(fitted)
+    result: list[Image.Image] = []
+    for crop, anchor in zip(fitted, anchors):
+        canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+        place_rgba(canvas, crop, (center - anchor, canvas_h - crop.height))
+        result.append(canvas)
+    return result
+
+
+def _fit_structure_crops(crops: list[Image.Image]) -> list[Image.Image]:
+    """Match body scale across frames using the base span, not silhouette height."""
+    if not crops:
+        return []
+    spans = [_base_span(crop) for crop in crops]
+    target = sorted(spans)[len(spans) // 2]
+    target = max(1, target)
+    fitted: list[Image.Image] = []
+    for crop, span in zip(crops, spans):
+        scale = target / max(1, span)
+        if abs(scale - 1.0) <= 0.03:
+            fitted.append(crop)
             continue
-        crop = image.crop(bbox)
         new_w = max(1, int(round(crop.width * scale)))
         new_h = max(1, int(round(crop.height * scale)))
-        resized = crop.resize((new_w, new_h), Image.Resampling.LANCZOS)
-        left = (image.width - new_w) // 2
-        top = image.height - new_h - 2
-        canvas.paste(resized, (left, max(0, top)), resized)
-        scaled.append(canvas)
-    return scaled
+        fitted.append(crop.resize((new_w, new_h), Image.Resampling.LANCZOS))
+    return fitted
+
+
+def _structure_canvas(
+    fitted: list[Image.Image],
+) -> tuple[int, int, int, list[int]]:
+    anchors = [_base_anchor_x(crop) for crop in fitted]
+    left_room = max(anchors) if anchors else 0
+    right_room = max(
+        (crop.width - anchor for crop, anchor in zip(fitted, anchors)),
+        default=0,
+    )
+    canvas_w = max(1, left_room + right_room)
+    canvas_h = max((crop.height for crop in fitted), default=1)
+    return canvas_w, canvas_h, left_room, anchors
+
+
+def _content_band(crop: Image.Image) -> tuple[int, int, int, int] | None:
+    """Opaque content box and the y where the ground band starts."""
+    bbox = crop.getbbox()
+    if bbox is None:
+        return None
+    left, top, right, bottom = bbox
+    content_h = max(1, bottom - top)
+    y0 = top + int(content_h * 0.68)
+    return left, right, y0, bottom
+
+
+def _base_span(crop: Image.Image) -> int:
+    """Opaque width of the lower band — a stable size reference for the footprint."""
+    band = _content_band(crop)
+    if band is None:
+        return max(1, crop.width)
+    left, right, y0, bottom = band
+    alpha = crop.getchannel("A")
+    pixels = alpha.load()
+    min_x = right
+    max_x = left
+    found = False
+    for y in range(y0, bottom):
+        for x in range(left, right):
+            if pixels[x, y] < 16:
+                continue
+            found = True
+            if x < min_x:
+                min_x = x
+            if x > max_x:
+                max_x = x
+    if not found:
+        return max(1, right - left)
+    return max(1, max_x - min_x + 1)
+
+
+def _base_anchor_x(crop: Image.Image) -> int:
+    """Horizontal center of the object's lower band — the part that sits on the ground.
+
+    Always measures against the opaque content box, so padding around an already
+    aligned frame does not pull the anchor toward a waving canopy or flame.
+    The returned x is in the original image's coordinates.
+    """
+    width, height = crop.size
+    if width <= 0 or height <= 0:
+        return 0
+    band = _content_band(crop)
+    if band is None:
+        return width // 2
+    left, right, y0, bottom = band
+    alpha = crop.getchannel("A")
+    pixels = alpha.load()
+    total = 0
+    weight = 0
+    for y in range(y0, bottom):
+        for x in range(left, right):
+            value = pixels[x, y]
+            if value < 16:
+                continue
+            total += x * value
+            weight += value
+    if weight <= 0:
+        return (left + right) // 2
+    return int(round(total / weight))
+
+
+def picture_tiles(
+    frames: list[Image.Image], picture_width: float, picture_height: float, fit: str
+) -> tuple[float, float]:
+    """On-map size of trimmed frames, in tiles. The object keeps its own proportions."""
+    target_w = clamp_picture(picture_width)
+    target_h = clamp_picture(picture_height)
+    if not frames:
+        return target_w, target_h
+    width, height = frames[0].size
+    aspect = max(1, width) / max(1, height)
+    if fit == FIT_WIDTH:
+        out_w, out_h = target_w, target_w / aspect
+    elif fit == FIT_HEIGHT:
+        out_w, out_h = target_h * aspect, target_h
+    else:
+        out_h = min(target_h, target_w / aspect)
+        out_w = out_h * aspect
+    return round(out_w, 2), round(out_h, 2)
+
+
+def visible_tiles(frames: list[Image.Image], width_tiles: int, height_tiles: int) -> tuple[float, float]:
+    """Size of the drawn object in an old frame that filled its whole footprint."""
+    if not frames:
+        return float(width_tiles), float(height_tiles)
+    frame = frames[0].convert("RGBA")
+    bbox = frame.getbbox()
+    if bbox is None:
+        return float(width_tiles), float(height_tiles)
+    return (
+        round((bbox[2] - bbox[0]) / frame.width * width_tiles, 2),
+        round((bbox[3] - bbox[1]) / frame.height * height_tiles, 2),
+    )
 
 
 def _write_manifest(folder: Path, settings: StructureSettings, frames: list[Path]) -> None:
@@ -430,7 +558,11 @@ def _write_manifest(folder: Path, settings: StructureSettings, frames: list[Path
             settings.width_tiles, settings.height_tiles, settings.block_mode, settings.blocked
         )],
         "style": settings.style,
-        "size_percent": clamp_size_percent(settings.size_percent),
+        "camera": settings.camera,
+        "camera_label": structure_camera_label(settings.camera),
+        "target_width": clamp_picture(settings.picture_width),
+        "target_height": clamp_picture(settings.picture_height),
+        "fit": settings.fit,
         "files": [path.name for path in frames],
     }
     (folder / "manifest.json").write_text(

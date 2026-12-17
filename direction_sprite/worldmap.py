@@ -44,9 +44,17 @@ class PropSet:
     block_mode: str
     source: str = ""
     blocked: list[bool] = field(default_factory=list)
+    picture_width: float = 0.0
+    picture_height: float = 0.0
 
     def mask(self) -> list[bool]:
         return resolve_blocked(self.width_tiles, self.height_tiles, self.block_mode, self.blocked)
+
+    def picture_size(self) -> tuple[float, float]:
+        """Drawn size in tiles. Older props without one fill their footprint."""
+        if self.picture_width > 0 and self.picture_height > 0:
+            return self.picture_width, self.picture_height
+        return float(self.width_tiles), float(self.height_tiles)
 
 
 @dataclass
@@ -54,6 +62,33 @@ class PlacedProp:
     prop_id: int
     x: int
     y: int
+
+
+@dataclass
+class MapNpcDef:
+    """NPC catalog entry copied into a saved map."""
+
+    name: str
+    source: str
+    behavior: str = "wander"
+    speed: float = 1.0
+    facing: str = "S"
+    width_tiles: int = 1
+    height_tiles: int = 1
+    picture_width: float = 1.0
+    picture_height: float = 2.0
+    idle: dict = field(default_factory=dict)  # code -> Image
+    walk: dict = field(default_factory=dict)  # code -> list[Image]
+    dialogue_face: object | None = None  # Image.Image | None
+
+
+@dataclass
+class PlacedNpc:
+    npc_id: int  # 1-based index into npc_defs
+    x: int
+    y: int
+    facing: str = "S"
+    uid: int = 0  # stable per-placement id for world dialogue binding
 
 
 @dataclass
@@ -70,10 +105,14 @@ class GameMap:
     terrains: list[TerrainSet] = field(default_factory=list)
     props: list[PropSet] = field(default_factory=list)
     placements: list[PlacedProp] = field(default_factory=list)
+    npc_defs: list[MapNpcDef] = field(default_factory=list)
+    npc_placements: list[PlacedNpc] = field(default_factory=list)
+    next_npc_uid: int = 1
     _stamps: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._fit_arrays()
+        self.ensure_npc_uids()
 
     def add_terrain(
         self,
@@ -112,8 +151,14 @@ class GameMap:
         source: str = "",
         reuse: bool = False,
         blocked: list[bool] | None = None,
+        picture_width: float = 0.0,
+        picture_height: float = 0.0,
     ) -> int:
-        """Return the 1-based prop id. A prop already on the map is selected again."""
+        """Return the 1-based prop id.
+
+        A prop already on the map is selected again, and its pictures and drawn size
+        are refreshed so placed copies follow the saved structure. Its footprint stays.
+        """
         if not frames:
             raise ValueError("구조물 그림이 없습니다.")
         label = name.strip() or f"구조물 {len(self.props) + 1}"
@@ -121,6 +166,10 @@ class GameMap:
         if reuse and key:
             for index, prop in enumerate(self.props):
                 if prop.source == key:
+                    prop.frames = [frame.copy() for frame in frames]
+                    prop.fps = min(8, max(2, int(fps)))
+                    prop.picture_width = max(0.0, float(picture_width))
+                    prop.picture_height = max(0.0, float(picture_height))
                     return index + 1
         width = max(1, int(width_tiles))
         height = max(1, int(height_tiles))
@@ -136,6 +185,8 @@ class GameMap:
                 mode_for_mask(width, height, mask),
                 key,
                 mask,
+                max(0.0, float(picture_width)),
+                max(0.0, float(picture_height)),
             )
         )
         return len(self.props)
@@ -200,13 +251,135 @@ class GameMap:
         del self.placements[instance]
         self.rebuild_objects()
 
+    def add_npc(
+        self,
+        *,
+        name: str,
+        source: str,
+        behavior: str,
+        speed: float,
+        facing: str,
+        width_tiles: int,
+        height_tiles: int,
+        picture_width: float,
+        picture_height: float,
+        idle: dict,
+        walk: dict | None = None,
+        dialogue_face: object | None = None,
+        reuse: bool = True,
+    ) -> int:
+        """Return 1-based npc def id. Reuses the same source name when asked."""
+        key = source.strip() or name.strip()
+        if reuse and key:
+            for index, npc in enumerate(self.npc_defs):
+                if npc.source == key or npc.name == key:
+                    npc.idle = dict(idle)
+                    npc.walk = {code: list(frames) for code, frames in (walk or {}).items()}
+                    npc.behavior = behavior
+                    npc.speed = speed
+                    npc.facing = facing
+                    npc.width_tiles = max(1, width_tiles)
+                    npc.height_tiles = max(1, height_tiles)
+                    npc.picture_width = picture_width
+                    npc.picture_height = picture_height
+                    npc.dialogue_face = dialogue_face
+                    return index + 1
+        self.npc_defs.append(
+            MapNpcDef(
+                name=name.strip() or f"NPC {len(self.npc_defs) + 1}",
+                source=key,
+                behavior=behavior,
+                speed=speed,
+                facing=facing or "S",
+                width_tiles=max(1, width_tiles),
+                height_tiles=max(1, height_tiles),
+                picture_width=picture_width,
+                picture_height=picture_height,
+                idle=dict(idle),
+                walk={code: list(frames) for code, frames in (walk or {}).items()},
+                dialogue_face=dialogue_face,
+            )
+        )
+        return len(self.npc_defs)
+
+    def place_npc(self, x: int, y: int, npc_id: int, facing: str | None = None) -> bool:
+        npc = self._npc(npc_id)
+        if npc is None or not self._in_cells(x, y):
+            return False
+        if self.collision[self._cell_index(x, y)] == 1:
+            return False
+        self.npc_placements.append(
+            PlacedNpc(
+                npc_id,
+                x,
+                y,
+                facing or npc.facing or "S",
+                uid=self.allocate_npc_uid(),
+            )
+        )
+        return True
+
+    def allocate_npc_uid(self) -> int:
+        uid = max(1, int(self.next_npc_uid or 1))
+        self.next_npc_uid = uid + 1
+        return uid
+
+    def ensure_npc_uids(self) -> None:
+        """Give every placement a stable uid (older maps may have none)."""
+        used = {placed.uid for placed in self.npc_placements if placed.uid > 0}
+        next_uid = max([self.next_npc_uid, 1] + ([max(used) + 1] if used else [1]))
+        for placed in self.npc_placements:
+            if placed.uid > 0:
+                continue
+            while next_uid in used:
+                next_uid += 1
+            placed.uid = next_uid
+            used.add(next_uid)
+            next_uid += 1
+        self.next_npc_uid = max(next_uid, self.next_npc_uid, 1)
+
+    def erase_npc(self, x: int, y: int) -> None:
+        index = self.npc_instance_at(x, y)
+        if index < 0:
+            return
+        del self.npc_placements[index]
+
+    def npc_instance_at(self, x: int, y: int) -> int:
+        if not self._in_cells(x, y):
+            return -1
+        for index in range(len(self.npc_placements) - 1, -1, -1):
+            placed = self.npc_placements[index]
+            if placed.x == x and placed.y == y:
+                return index
+        return -1
+
+    def remove_npc_def(self, npc_id: int) -> None:
+        index = npc_id - 1
+        if index < 0 or index >= len(self.npc_defs):
+            return
+        del self.npc_defs[index]
+        kept: list[PlacedNpc] = []
+        for placed in self.npc_placements:
+            if placed.npc_id == npc_id:
+                continue
+            if placed.npc_id > npc_id:
+                placed.npc_id -= 1
+            kept.append(placed)
+        self.npc_placements = kept
+
+    def _npc(self, npc_id: int) -> MapNpcDef | None:
+        index = npc_id - 1
+        if index < 0 or index >= len(self.npc_defs):
+            return None
+        return self.npc_defs[index]
+
     def prop_instance_at(self, x: int, y: int) -> int:
         """The prop to grab: a blocked part in front, otherwise the front-most picture."""
         if not self._in_cells(x, y):
             return -1
         occupants = self._occupants(x, y)
         if not occupants:
-            return -1
+            return self._picture_at(x + 0.5, y + 0.5)
         blocking = [instance for instance, blocks in occupants if blocks]
         chosen = blocking or [instance for instance, _blocks in occupants]
         return max(chosen, key=lambda instance: (self.placements[instance].y, instance))
@@ -237,6 +410,27 @@ class GameMap:
         left = anchor_x - (width - 1) // 2
         top = anchor_y - (height - 1)
         return [(left + dx, top + dy) for dy in range(height) for dx in range(width)]
+
+    def picture_rect(self, anchor_x: int, anchor_y: int, prop: PropSet) -> tuple[float, float, float, float]:
+        """Left, top, width, height in tiles. The picture stands on the footprint's bottom edge."""
+        left = anchor_x - (prop.width_tiles - 1) // 2
+        center_x = left + prop.width_tiles / 2
+        bottom = anchor_y + 1
+        picture_w, picture_h = prop.picture_size()
+        return center_x - picture_w / 2, bottom - picture_h, picture_w, picture_h
+
+    def _picture_at(self, x: float, y: float) -> int:
+        """The front-most placed picture covering this point, or -1."""
+        found = -1
+        for instance, placed in enumerate(self.placements):
+            prop = self._prop(placed.prop_id)
+            if prop is None:
+                continue
+            left, top, width, height = self.picture_rect(placed.x, placed.y, prop)
+            if left <= x < left + width and top <= y < top + height:
+                if found < 0 or (placed.y, instance) > (self.placements[found].y, found):
+                    found = instance
+        return found
 
     def rebuild_objects(self) -> None:
         kept: list[PlacedProp] = []
@@ -330,6 +524,11 @@ class GameMap:
         self.start_x = min(self.start_x, width - 1)
         self.start_y = min(self.start_y, height - 1)
         self.rebuild_objects()
+        self.npc_placements = [
+            placed
+            for placed in self.npc_placements
+            if 0 <= placed.x < self.width and 0 <= placed.y < self.height
+        ]
         self.restamp()
 
     def cell_layers(self, x: int, y: int) -> list[tuple[int, int]]:
@@ -524,6 +723,8 @@ def save_map(game_map: GameMap) -> Path:
                 "fps": prop.fps,
                 "block_mode": prop.block_mode,
                 "blocked": [1 if cell else 0 for cell in prop.mask()],
+                "picture_width": prop.picture_width,
+                "picture_height": prop.picture_height,
                 "frames": names,
             }
         )
@@ -543,6 +744,60 @@ def save_map(game_map: GameMap) -> Path:
             for placed in game_map.placements
         ],
     }
+    npc_payload: list[dict[str, object]] = []
+    for npc_index, npc in enumerate(game_map.npc_defs):
+        npc_dir = folder / "npcs" / str(npc_index)
+        idle_dir = npc_dir / "idle"
+        walk_dir = npc_dir / "walk"
+        idle_dir.mkdir(parents=True)
+        walk_dir.mkdir(parents=True)
+        idle_files: dict[str, str] = {}
+        for code, image in npc.idle.items():
+            filename = f"{code}.png"
+            image.save(idle_dir / filename, format="PNG")
+            idle_files[str(code)] = f"idle/{filename}"
+        walk_files: dict[str, list[str]] = {}
+        for code, frames in npc.walk.items():
+            relatives: list[str] = []
+            for frame_index, image in enumerate(frames, start=1):
+                filename = f"{code}_{frame_index:02d}.png"
+                image.save(walk_dir / filename, format="PNG")
+                relatives.append(f"walk/{filename}")
+            if relatives:
+                walk_files[str(code)] = relatives
+        face_rel = ""
+        if npc.dialogue_face is not None:
+            face_rel = "dialogue_face.png"
+            npc.dialogue_face.save(npc_dir / face_rel, format="PNG")
+        npc_payload.append(
+            {
+                "name": npc.name,
+                "source": npc.source,
+                "behavior": npc.behavior,
+                "speed": npc.speed,
+                "facing": npc.facing,
+                "width_tiles": npc.width_tiles,
+                "height_tiles": npc.height_tiles,
+                "picture_width": npc.picture_width,
+                "picture_height": npc.picture_height,
+                "idle": idle_files,
+                "walk": walk_files,
+                "dialogue_face": face_rel,
+            }
+        )
+    payload["npc_defs"] = npc_payload
+    game_map.ensure_npc_uids()
+    payload["next_npc_uid"] = game_map.next_npc_uid
+    payload["npc_placements"] = [
+        {
+            "npc": placed.npc_id,
+            "x": placed.x,
+            "y": placed.y,
+            "facing": placed.facing,
+            "uid": placed.uid,
+        }
+        for placed in game_map.npc_placements
+    ]
     (folder / "map.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return folder
 
@@ -629,12 +884,68 @@ def _read_map(folder: Path) -> GameMap:
             block_mode=str(item.get("block_mode") or BLOCK_BASE),
             source=str(item.get("source") or ""),
             blocked=[bool(cell) for cell in item.get("blocked") or []] or None,
+            picture_width=float(item.get("picture_width") or 0),
+            picture_height=float(item.get("picture_height") or 0),
         )
     game_map.placements = [
         PlacedProp(int(item.get("prop") or 0), int(item.get("x") or 0), int(item.get("y") or 0))
         for item in data.get("placements") or []
         if isinstance(item, dict)
     ]
+    for npc_index, item in enumerate(data.get("npc_defs") or []):
+        if not isinstance(item, dict):
+            continue
+        idle: dict[str, Image.Image] = {}
+        for code, relative in (item.get("idle") or {}).items():
+            path = folder / "npcs" / str(npc_index) / str(relative)
+            if path.is_file():
+                idle[str(code)] = _load_rgba(path)
+        walk: dict[str, list[Image.Image]] = {}
+        for code, frames in (item.get("walk") or {}).items():
+            loaded: list[Image.Image] = []
+            for relative in frames or []:
+                path = folder / "npcs" / str(npc_index) / str(relative)
+                if path.is_file():
+                    loaded.append(_load_rgba(path))
+            if loaded:
+                walk[str(code)] = loaded
+        if not idle:
+            continue
+        face = None
+        face_rel = str(item.get("dialogue_face") or "").strip()
+        if face_rel:
+            face_path = folder / "npcs" / str(npc_index) / face_rel
+            if face_path.is_file():
+                face = _load_rgba(face_path)
+        game_map.npc_defs.append(
+            MapNpcDef(
+                name=str(item.get("name") or ""),
+                source=str(item.get("source") or ""),
+                behavior=str(item.get("behavior") or "wander"),
+                speed=float(item.get("speed") or 1.0),
+                facing=str(item.get("facing") or "S"),
+                width_tiles=int(item.get("width_tiles") or 1),
+                height_tiles=int(item.get("height_tiles") or 1),
+                picture_width=float(item.get("picture_width") or 1.0),
+                picture_height=float(item.get("picture_height") or 2.0),
+                idle=idle,
+                walk=walk,
+                dialogue_face=face,
+            )
+        )
+    game_map.next_npc_uid = max(1, int(data.get("next_npc_uid") or 1))
+    game_map.npc_placements = [
+        PlacedNpc(
+            int(item.get("npc") or 0),
+            int(item.get("x") or 0),
+            int(item.get("y") or 0),
+            str(item.get("facing") or "S"),
+            uid=int(item.get("uid") or 0),
+        )
+        for item in data.get("npc_placements") or []
+        if isinstance(item, dict)
+    ]
+    game_map.ensure_npc_uids()
     game_map.rebuild_objects()
     game_map.restamp()
     return game_map

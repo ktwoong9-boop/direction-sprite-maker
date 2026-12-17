@@ -46,6 +46,14 @@ def tileset_exists(name: str) -> bool:
     return _folder_for(name.strip()) is not None
 
 
+def delete_tileset(name: str) -> None:
+    folder = _folder_for(name.strip())
+    if folder is None:
+        raise ValueError("저장한 타일셋을 찾지 못했습니다.")
+    _require_inside(folder)
+    shutil.rmtree(folder)
+
+
 def save_tileset(
     name: str,
     tiles: list[Image.Image],
@@ -57,19 +65,24 @@ def save_tileset(
     roughness: float = 0.3,
     connection: float = 0.5,
     style: str = "",
+    repair: bool = True,
+    extra: dict[str, object] | None = None,
 ) -> Path:
     display_name = name.strip()
     if not display_name:
         raise ValueError("타일셋 이름을 입력하세요.")
     if len(tiles) != TILE_COUNT:
         raise ValueError("바닥 타일 16장이 필요합니다.")
-    repaired = repair_tiles(
-        tiles,
-        cliff=cliff,
-        roughness=roughness,
-        connection=connection,
-        clear_empty=empty_mode != "material",
-    )
+    if repair:
+        repaired = repair_tiles(
+            tiles,
+            cliff=cliff,
+            roughness=roughness,
+            connection=connection,
+            clear_empty=empty_mode != "material",
+        )
+    else:
+        repaired = [tile.convert("RGBA") for tile in tiles]
     folder = _folder_for(display_name) or (tilesets_dir() / _safe_folder(display_name))
     _require_inside(folder)
     if folder.exists():
@@ -93,6 +106,7 @@ def save_tileset(
         "connection": connection,
         "style": style,
         "tiles": names,
+        **(extra or {}),
     }
     (folder / "manifest.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),
@@ -131,6 +145,15 @@ def tileset_preview_path(name: str) -> Path | None:
         return None
     preview = folder / "preview.png"
     return preview if preview.is_file() else None
+
+
+def tileset_swatch_path(name: str) -> Path | None:
+    """The fully filled tile of a saved set, used as a theme reference for new sets."""
+    folder = _folder_for(name.strip())
+    if folder is None:
+        return None
+    swatch = folder / "tiles" / "tile_15.png"
+    return swatch if swatch.is_file() else None
 
 
 def tilesets_dir() -> Path:

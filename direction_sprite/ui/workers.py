@@ -9,11 +9,21 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from direction_sprite.config import AppConfig
 from direction_sprite.actions import ActionResult, generate_actions
+from direction_sprite.cleanup import reclean_job
 from direction_sprite.generator import FrameFile, GenerationResult, generate_sheet
 from direction_sprite.openai_client import OpenAIError, test_api_key
 from direction_sprite.tileset import TilesetResult, TilesetSettings, generate_tileset
+from direction_sprite.npc import NpcSettings
+from direction_sprite.npc_gen import (
+    NpcBaseResult,
+    NpcIdleResult,
+    NpcWalkResult,
+    generate_npc_base,
+    generate_npc_idle,
+    generate_npc_walk,
+)
 from direction_sprite.structure import StructureResult, StructureSettings, generate_structure
-from direction_sprite.walk import WalkResult, generate_walk
+from direction_sprite.walk import WalkResult, generate_motion
 
 
 class CallWorker(QThread):
@@ -31,6 +41,33 @@ class CallWorker(QThread):
             self.failed.emit(str(exc))
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class CleanupWorker(QThread):
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    logged = pyqtSignal(str)
+
+    def __init__(self, output_dir: Path, remove_background: bool, tolerance: int, strength: str) -> None:
+        super().__init__()
+        self._output_dir = output_dir
+        self._remove_background = remove_background
+        self._tolerance = tolerance
+        self._strength = strength
+
+    def run(self) -> None:
+        try:
+            done = reclean_job(
+                self._output_dir,
+                remove_background=self._remove_background,
+                tolerance=self._tolerance,
+                strength=self._strength,
+                log=self.logged.emit,
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(done)
 
 
 class GenerateWorker(QThread):
@@ -94,6 +131,9 @@ class WalkWorker(QThread):
         remove_background: bool,
         tolerance: int,
         only: set[str] | None,
+        mirror: bool = False,
+        kinds: tuple[str, ...] = ("walk",),
+        extras: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self._config = config
@@ -102,36 +142,46 @@ class WalkWorker(QThread):
         self._count = count
         self._camera = camera
         self._extra = extra
+        self._extras = extras or {}
         self._remove_background = remove_background
         self._tolerance = tolerance
         self._only = only
+        self._mirror = mirror
+        self._kinds = kinds
         self._cancel = False
 
     def cancel(self) -> None:
         self._cancel = True
 
     def run(self) -> None:
+        results: dict[str, WalkResult] = {}
         try:
-            result: WalkResult = generate_walk(
-                self._config,
-                idle_frames=self._idle_frames,
-                output_dir=self._output_dir,
-                count=self._count,
-                camera=self._camera,
-                extra=self._extra,
-                remove_background=self._remove_background,
-                tolerance=self._tolerance,
-                only=self._only,
-                log=self.logged.emit,
-                should_cancel=lambda: self._cancel,
-            )
+            for kind in self._kinds:
+                if self._cancel:
+                    break
+                note = self._extras.get(kind, self._extra)
+                results[kind] = generate_motion(
+                    self._config,
+                    kind=kind,
+                    idle_frames=self._idle_frames,
+                    output_dir=self._output_dir,
+                    count=self._count,
+                    camera=self._camera,
+                    extra=note,
+                    remove_background=self._remove_background,
+                    tolerance=self._tolerance,
+                    only=self._only,
+                    log=self.logged.emit,
+                    should_cancel=lambda: self._cancel,
+                    mirror=self._mirror,
+                )
         except OpenAIError as exc:
             self.failed.emit(str(exc))
             return
         except Exception as exc:
             self.failed.emit(str(exc))
             return
-        self.succeeded.emit(result)
+        self.succeeded.emit(results)
 
 
 class ActionWorker(QThread):
@@ -242,6 +292,93 @@ class StructureWorker(QThread):
                 self._config,
                 self._settings,
                 reference_path=self._reference_path,
+                log=self.logged.emit,
+            )
+        except (OpenAIError, ValueError) as exc:
+            self.failed.emit(str(exc))
+            return
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(result)
+
+
+class NpcBaseWorker(QThread):
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    logged = pyqtSignal(str)
+
+    def __init__(self, config: AppConfig, settings: NpcSettings) -> None:
+        super().__init__()
+        self._config = config
+        self._settings = settings
+
+    def run(self) -> None:
+        try:
+            result: NpcBaseResult = generate_npc_base(
+                self._config,
+                self._settings,
+                log=self.logged.emit,
+            )
+        except (OpenAIError, ValueError) as exc:
+            self.failed.emit(str(exc))
+            return
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(result)
+
+
+class NpcIdleWorker(QThread):
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    logged = pyqtSignal(str)
+
+    def __init__(self, config: AppConfig, settings: NpcSettings, base) -> None:
+        super().__init__()
+        self._config = config
+        self._settings = settings
+        self._base = base
+
+    def run(self) -> None:
+        try:
+            result: NpcIdleResult = generate_npc_idle(
+                self._config,
+                self._settings,
+                self._base,
+                log=self.logged.emit,
+            )
+        except (OpenAIError, ValueError) as exc:
+            self.failed.emit(str(exc))
+            return
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(result)
+
+
+class NpcWalkWorker(QThread):
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    logged = pyqtSignal(str)
+
+    def __init__(
+        self,
+        config: AppConfig,
+        settings: NpcSettings,
+        idle: dict,
+    ) -> None:
+        super().__init__()
+        self._config = config
+        self._settings = settings
+        self._idle = idle
+
+    def run(self) -> None:
+        try:
+            result: NpcWalkResult = generate_npc_walk(
+                self._config,
+                self._settings,
+                self._idle,
                 log=self.logged.emit,
             )
         except (OpenAIError, ValueError) as exc:

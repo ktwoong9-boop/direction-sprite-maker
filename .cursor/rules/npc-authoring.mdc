@@ -1,0 +1,22 @@
+---
+description: NPC tab authoring and map placement conventions
+alwaysApply: true
+---
+
+# NPC authoring
+
+- Tab order: 시트 → **NPC** → 타일셋 → 구조물 → 맵 → 월드맵 → 필드.
+- Authoring steps: **1) 정면 이미지** → **맵 크기(캐릭터 2칸과 비교·수정)** → **2) 상하좌우 정지/걷기 시트** → **3) 움직임(행동·속도·대화 얼굴)**.
+- Size compare uses the same `StructurePreview` as structures; picture width/height can change after art without regenerating.
+- Saved under `npcs/<name>/` via `npc_library.py` (manifest + `base.png` + idle/walk + dialogue_face).
+- Field behavior (`approach` / `flee` / `wander` / `idle`), speed, and dialogue face (default upper-body crop) live in the manifest.
+- Maps copy NPC defs into `maps/*/npcs/` and place them with `npc_placements` (`worldmap.py`), including `dialogue_face.png`.
+- AI: 「정면 이미지 생성」 → 「정지 시트 생성」(base 참고) → 「걷기 시트 생성」 (`npc_gen.py`).
+  API 없이: 「임시 도안(정면)」 → 「임시 시트」.
+- Animal subjects (뱀/고양이 등) stay pure animals — no anthropomorphizing or human accessories.
+- 「형태」 (`NpcSettings.form`): 순수 동물·생물 / 사물·물체 / 캐릭터 / 자동 판별. Explicit choice wins; 자동 reads subject + 추가 안내 (`resolve_form` in `npc_gen.py`).
+- 「최근 생성 열기」 loads `output/npcs/base_*|idle_*|walk_*` jobs to continue the pipeline.
+- Library 「불러와 편집」 reloads base/idle/walk/settings for regenerate or settings-only re-save.
+- Field play: NPCs move by behavior; near an NPC press **E** to talk with the dialogue face overlay.
+- Field collision: player and NPCs do not occupy the same body radius (also NPC–NPC).
+- Do not put chat servers or multiplayer NPC sync in this studio.

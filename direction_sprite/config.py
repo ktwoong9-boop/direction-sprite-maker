@@ -26,6 +26,7 @@ IMAGE_MODELS = (
 )
 IMAGE_SIZES = ("1024x1024", "1536x1536", "2048x2048")
 IMAGE_QUALITIES = ("low", "medium", "high", "auto")
+CLEANUP_STRENGTHS = ("normal", "light", "strong")
 
 
 @dataclass
@@ -35,6 +36,7 @@ class AppConfig:
     image_size: str = "1024x1024"
     image_quality: str = "medium"
     output_dir: str = ""
+    cleanup_strength: str = "normal"
 
     @classmethod
     def load(cls) -> AppConfig:
@@ -55,6 +57,8 @@ class AppConfig:
             self.image_size = IMAGE_SIZES[0]
         if self.image_quality not in IMAGE_QUALITIES:
             self.image_quality = "medium"
+        if self.cleanup_strength not in CLEANUP_STRENGTHS:
+            self.cleanup_strength = CLEANUP_STRENGTHS[0]
         return self
 
     def save(self) -> None:

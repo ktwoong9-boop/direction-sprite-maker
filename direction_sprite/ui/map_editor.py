@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 
 from PIL import Image
-from PyQt6.QtCore import QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
+from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap, QWheelEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -25,6 +26,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from direction_sprite.npc import npc_content_dest, npc_shared_scale
+from direction_sprite.npc_library import list_saved_npcs, load_saved_npc
 from direction_sprite.structure_library import (
     list_saved_structures,
     load_saved_structure,
@@ -48,25 +51,41 @@ BRUSHES = (
     ("prop", "구조물 놓기"),
     ("prop_move", "구조물 이동"),
     ("prop_erase", "구조물 지우기"),
+    ("npc", "NPC 놓기"),
+    ("npc_erase", "NPC 지우기"),
     ("walk", "걸을 수 있음"),
     ("block", "막힘"),
     ("start", "시작 위치"),
 )
 FLOOR_BRUSHES = {"floor", "erase"}
 PROP_BRUSHES = {"prop", "prop_move", "prop_erase"}
+NPC_BRUSHES = {"npc", "npc_erase"}
+VIEW_ZOOM_MIN = 0.25
+VIEW_ZOOM_MAX = 4.0
+VIEW_ZOOM_DEFAULT = 1.0
+SIDE_PANEL_WIDTH = 360
+PALETTE_COLUMNS = 3
 
 
 class MapCanvas(QWidget):
     changed = pyqtSignal()
+    zoom_requested = pyqtSignal(QPoint, int)
+    pan_requested = pyqtSignal(QPoint)
 
     def __init__(self) -> None:
         super().__init__()
         self._map: GameMap | None = None
+        self._zoom = VIEW_ZOOM_DEFAULT
+        self._pan_from: QPoint | None = None
         self._pixmaps: list[list[QPixmap]] = []
         self._prop_pixmaps: list[list[QPixmap]] = []
+        self._npc_pixmaps: list[QPixmap | None] = []
+        self._npc_content_bounds: list[QRectF | None] = []
+        self._npc_content_sizes: list[list[tuple[float, float]]] = []
         self._brush = "floor"
         self._terrain_id = 1
         self._prop_id = 0
+        self._npc_id = 0
         self._show_collision = True
         self._last: QPoint | None = None
         self._hover: tuple[int, int] | None = None
@@ -88,6 +107,16 @@ class MapCanvas(QWidget):
             self._terrain_id = max(1, len(game_map.terrains))
         if self._prop_id > len(game_map.props):
             self._prop_id = len(game_map.props)
+        self._npc_pixmaps = []
+        self._npc_content_bounds = []
+        self._npc_content_sizes = []
+        for npc in game_map.npc_defs:
+            pixmap, content, sizes = _npc_pixmap_with_bounds(npc)
+            self._npc_pixmaps.append(pixmap)
+            self._npc_content_bounds.append(content)
+            self._npc_content_sizes.append(sizes)
+        if self._npc_id > len(game_map.npc_defs):
+            self._npc_id = len(game_map.npc_defs)
         self._resize()
         self.update()
 
@@ -97,8 +126,12 @@ class MapCanvas(QWidget):
     def set_prop(self, prop_id: int) -> None:
         self._prop_id = prop_id
 
+    def set_npc(self, npc_id: int) -> None:
+        self._npc_id = npc_id
+
     def set_brush(self, brush: str) -> None:
         self._brush = brush
+        self.update()
 
     def set_show_collision(self, visible: bool) -> None:
         self._show_collision = visible
@@ -127,7 +160,7 @@ class MapCanvas(QWidget):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "저장된 타일셋이나 구조물을 불러온 뒤 배치하세요")
             painter.end()
             return
-        size = game_map.tile_size
+        size = self.view_size()
         exposed = event.rect()
         first_x = max(0, exposed.left() // size)
         first_y = max(0, exposed.top() // size)
@@ -146,6 +179,7 @@ class MapCanvas(QWidget):
                     painter.fillRect(x * size, y * size, size, size, QColor(180, 40, 40, 70))
         self._paint_props(painter, game_map, size)
         self._paint_prop_target(painter, game_map, size)
+        self._paint_npcs(painter, game_map, size)
         painter.setPen(QColor(255, 255, 255, 40))
         for x in range(first_x, last_x + 2):
             painter.drawLine(x * size, first_y * size, x * size, (last_y + 1) * size)
@@ -163,6 +197,7 @@ class MapCanvas(QWidget):
         painter.end()
 
     def _paint_props(self, painter: QPainter, game_map: GameMap, size: int) -> None:
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         ordered = sorted(game_map.placements, key=lambda placed: (placed.y, placed.x))
         for placed in ordered:
             prop_index = placed.prop_id - 1
@@ -187,10 +222,8 @@ class MapCanvas(QWidget):
             left, top = cells[0]
             if carried and not self._carry_valid:
                 painter.setOpacity(0.45)
-            painter.drawPixmap(
-                QRect(left * size, top * size, prop.width_tiles * size, prop.height_tiles * size),
-                frames[frame_index],
-            )
+            frame = frames[frame_index]
+            painter.drawPixmap(_picture_target(game_map, anchor_x, anchor_y, prop, size), frame, QRectF(frame.rect()))
             painter.setOpacity(1)
             if carried:
                 color = QColor("#8fd18f") if self._carry_valid else QColor("#e06a6a")
@@ -220,14 +253,98 @@ class MapCanvas(QWidget):
             return
         left, top = cells[0]
         color = QColor("#e06a6a") if self._brush == "prop_erase" else QColor("#8fd18f")
-        painter.setPen(QPen(color, 2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(color, 1, Qt.PenStyle.DashLine))
+        painter.drawRect(_picture_target(game_map, placed.x, placed.y, prop, size))
+        painter.setPen(QPen(color, 2))
         painter.drawRect(left * size, top * size, prop.width_tiles * size, prop.height_tiles * size)
+
+    def _npc_rect(self, game_map: GameMap, npc, x: int, y: int, size: int) -> QRectF:
+        width = max(0.25, float(npc.picture_width)) * size
+        height = max(0.25, float(npc.picture_height)) * size
+        return QRectF(x * size + (size - width) / 2, (y + 1) * size - height, width, height)
+
+    def _npc_draw_rect(
+        self,
+        game_map: GameMap,
+        npc,
+        x: int,
+        y: int,
+        size: int,
+        pixmap: QPixmap,
+        content: QRectF | None,
+        *,
+        scale: float | None = None,
+    ) -> tuple[QRectF, QRectF]:
+        """Destination and source rects: uniform scale inside the picture box."""
+        target = self._npc_rect(game_map, npc, x, y, size)
+        feet_x = target.center().x()
+        feet_y = target.bottom()
+        if content is None or content.width() <= 0 or content.height() <= 0:
+            left, top, out_w, out_h = npc_content_dest(
+                feet_x,
+                feet_y,
+                target.width(),
+                target.height(),
+                target.width(),
+                target.height(),
+                feet_ratio=1.0,
+                scale=scale,
+            )
+            return QRectF(left, top, out_w, out_h), QRectF(pixmap.rect())
+        left, top, out_w, out_h = npc_content_dest(
+            feet_x,
+            feet_y,
+            target.width(),
+            target.height(),
+            float(content.width()),
+            float(content.height()),
+            feet_ratio=1.0,
+            scale=scale,
+        )
+        return QRectF(left, top, out_w, out_h), content
+
+    def _paint_npcs(self, painter: QPainter, game_map: GameMap, size: int) -> None:
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        ordered = sorted(game_map.npc_placements, key=lambda placed: (placed.y, placed.x))
+        for placed in ordered:
+            npc = game_map._npc(placed.npc_id)
+            index = placed.npc_id - 1
+            if npc is None or index >= len(self._npc_pixmaps):
+                continue
+            pixmap = self._npc_pixmaps[index]
+            if pixmap is None:
+                continue
+            content = self._npc_content_bounds[index] if index < len(self._npc_content_bounds) else None
+            sizes = self._npc_content_sizes[index] if index < len(self._npc_content_sizes) else []
+            target = self._npc_rect(game_map, npc, placed.x, placed.y, size)
+            shared = npc_shared_scale(target.width(), target.height(), sizes) if sizes else None
+            dest, source = self._npc_draw_rect(
+                game_map, npc, placed.x, placed.y, size, pixmap, content, scale=shared
+            )
+            painter.drawPixmap(dest, pixmap, source)
+        if self._brush == "npc_erase" and self._hover is not None:
+            hover_x, hover_y = self._hover
+            instance = game_map.npc_instance_at(hover_x, hover_y)
+            if instance >= 0:
+                placed = game_map.npc_placements[instance]
+                npc = game_map._npc(placed.npc_id)
+                if npc is not None:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor("#e06a6a"), 1, Qt.PenStyle.DashLine))
+                    painter.drawRect(self._npc_rect(game_map, npc, placed.x, placed.y, size))
+                    painter.setPen(QPen(QColor("#e06a6a"), 2))
+                    painter.drawRect(placed.x * size, placed.y * size, size, size)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         self.setFocus()
         point = event.position().toPoint()
-        if event.button() == Qt.MouseButton.RightButton and self._brush in {"prop", "prop_move", "prop_erase"}:
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._pan_from = event.globalPosition().toPoint()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif event.button() == Qt.MouseButton.RightButton and self._brush in NPC_BRUSHES:
+            self._delete_npc_at(point)
+        elif event.button() == Qt.MouseButton.RightButton and self._brush in PROP_BRUSHES:
             self._delete_at(point)
         elif event.button() == Qt.MouseButton.LeftButton and self._brush == "prop_move":
             self._begin_carry(point)
@@ -237,40 +354,80 @@ class MapCanvas(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._pan_from is not None:
+            now = event.globalPosition().toPoint()
+            self.pan_requested.emit(now - self._pan_from)
+            self._pan_from = now
+            return
         self._hover = self._cell_at(event.position().toPoint())
         if self._carry is not None and event.buttons() & Qt.MouseButton.LeftButton:
             self._preview_carry(self._hover)
-        elif event.buttons() & Qt.MouseButton.LeftButton and self._brush != "prop_move":
+        elif event.buttons() & Qt.MouseButton.LeftButton and self._brush not in PROP_BRUSHES | NPC_BRUSHES:
             self._apply(event.position().toPoint())
         else:
             self.update()
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._pan_from = None
+            self.unsetCursor()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._carry is not None:
             self._finish_carry()
         self._last = None
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        if (
-            event.key() in {Qt.Key.Key_Delete, Qt.Key.Key_Backspace}
-            and self._brush in PROP_BRUSHES
-            and self._hover is not None
-        ):
-            self._delete_at(QPoint(self._hover[0] * self._tile_size(), self._hover[1] * self._tile_size()))
-            return
+        if event.key() in {Qt.Key.Key_Delete, Qt.Key.Key_Backspace}:
+            if self._brush in PROP_BRUSHES and self._hover is not None:
+                self._delete_at(QPoint(self._hover[0] * self._tile_size(), self._hover[1] * self._tile_size()))
+                return
+            if self._brush in NPC_BRUSHES and self._hover is not None:
+                self._delete_npc_at(QPoint(self._hover[0] * self._tile_size(), self._hover[1] * self._tile_size()))
+                return
         super().keyPressEvent(event)
 
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        delta = event.angleDelta().y()
+        if delta == 0 or self._map is None:
+            super().wheelEvent(event)
+            return
+        self.zoom_requested.emit(event.position().toPoint(), delta)
+        event.accept()
+
+    def view_size(self) -> int:
+        base = self._map.tile_size if self._map is not None else 48
+        return max(8, int(round(base * self._zoom)))
+
+    def zoom_percent(self) -> int:
+        return int(round(self._zoom * 100))
+
+    def step_zoom(self, delta_y: int) -> tuple[int, int]:
+        old = self.view_size()
+        if delta_y == 0:
+            return old, old
+        return self.set_zoom(self._zoom * (1.25 ** (delta_y / 120.0)))
+
+    def set_zoom(self, zoom: float) -> tuple[int, int]:
+        old = self.view_size()
+        self._zoom = min(VIEW_ZOOM_MAX, max(VIEW_ZOOM_MIN, zoom))
+        new = self.view_size()
+        if new != old:
+            self._resize()
+            self.update()
+        return old, new
+
     def _tile_size(self) -> int:
-        return self._map.tile_size if self._map is not None else 48
+        return self.view_size()
 
     def _cell_at(self, point: QPoint) -> tuple[int, int] | None:
         game_map = self._map
         if game_map is None:
             return None
-        x = point.x() // game_map.tile_size
-        y = point.y() // game_map.tile_size
+        size = self.view_size()
+        x = point.x() // size
+        y = point.y() // size
         if not (0 <= x < game_map.width and 0 <= y < game_map.height):
             return None
         return x, y
@@ -330,12 +487,22 @@ class MapCanvas(QWidget):
         self.update()
         self.changed.emit()
 
+    def _delete_npc_at(self, point: QPoint) -> None:
+        game_map = self._map
+        cell = self._cell_at(point)
+        if game_map is None or cell is None:
+            return
+        game_map.erase_npc(cell[0], cell[1])
+        self.update()
+        self.changed.emit()
+
     def _apply(self, point: QPoint) -> None:
         game_map = self._map
         if game_map is None:
             return
-        x = point.x() // game_map.tile_size
-        y = point.y() // game_map.tile_size
+        size = self.view_size()
+        x = point.x() // size
+        y = point.y() // size
         for cell_x, cell_y in _line(self._last, QPoint(x, y)):
             if self._brush == "floor":
                 if self._terrain_id <= 0:
@@ -349,6 +516,13 @@ class MapCanvas(QWidget):
                 game_map.place_prop(cell_x, cell_y, self._prop_id)
             elif self._brush == "prop_erase":
                 game_map.erase_prop(cell_x, cell_y)
+            elif self._brush == "npc":
+                if self._npc_id <= 0:
+                    return
+                if game_map.npc_instance_at(cell_x, cell_y) < 0:
+                    game_map.place_npc(cell_x, cell_y, self._npc_id)
+            elif self._brush == "npc_erase":
+                game_map.erase_npc(cell_x, cell_y)
             elif self._brush == "walk":
                 game_map.set_blocked(cell_x, cell_y, False)
             elif self._brush == "block":
@@ -363,7 +537,8 @@ class MapCanvas(QWidget):
         game_map = self._map
         if game_map is None:
             return
-        self.setFixedSize(game_map.width * game_map.tile_size, game_map.height * game_map.tile_size)
+        size = self.view_size()
+        self.setFixedSize(game_map.width * size, game_map.height * size)
 
 
 class MapEditor(QWidget):
@@ -381,10 +556,13 @@ class MapEditor(QWidget):
         self.canvas.set_map(game_map)
         self._fill_icons(len(game_map.terrains))
         self._fill_prop_icons(len(game_map.props))
+        self._fill_npc_icons(len(game_map.npc_defs))
         if game_map.terrains:
             self._enter_terrain(len(game_map.terrains))
         elif game_map.props:
             self._enter_prop(len(game_map.props))
+        elif game_map.npc_defs:
+            self._enter_npc(len(game_map.npc_defs))
         self.width_spin.setValue(game_map.width)
         self.height_spin.setValue(game_map.height)
         if game_map.name:
@@ -405,110 +583,167 @@ class MapEditor(QWidget):
         return self._map
 
     def _build(self) -> None:
-        layout = QVBoxLayout(self)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
         self.canvas = MapCanvas()
+        self.canvas.zoom_requested.connect(self._zoom_about)
+        self.canvas.pan_requested.connect(self._pan_by)
+
+        map_column = QVBoxLayout()
+        map_column.setSpacing(4)
         tools = QHBoxLayout()
+        tools.addWidget(QLabel("붓"))
         self.brush_combo = QComboBox()
         for brush, label in BRUSHES:
             self.brush_combo.addItem(label, brush)
         self.brush_combo.currentIndexChanged.connect(self._on_brush)
         self.brush_combo.setToolTip(
             "구조물 이동은 놓은 구조물을 끌어 다른 칸에 둡니다. "
-            "구조물 지우기, 오른쪽 클릭, Delete 키로 맵에서 지웁니다."
+            "오른쪽 클릭이나 Delete로 구조물을 지웁니다."
         )
         tools.addWidget(self.brush_combo)
-        self.load_tileset_button = QPushButton("타일셋 불러오기")
-        self.load_tileset_button.clicked.connect(self._load_tileset)
-        tools.addWidget(self.load_tileset_button)
-        self.load_structure_button = QPushButton("구조물 불러오기")
-        self.load_structure_button.clicked.connect(self._load_structure)
-        tools.addWidget(self.load_structure_button)
-        self.remove_tileset_button = QPushButton("타일셋 빼기")
-        self.remove_tileset_button.setToolTip("맵에 불러 둔 타일셋을 뺍니다. 그 타일셋으로 칠한 바닥도 지워집니다.")
-        self.remove_tileset_button.clicked.connect(self._remove_tileset)
-        tools.addWidget(self.remove_tileset_button)
-        self.remove_structure_button = QPushButton("구조물 빼기")
-        self.remove_structure_button.setToolTip("맵에 불러 둔 구조물을 뺍니다. 맵에 놓은 복사본도 지워집니다.")
-        self.remove_structure_button.clicked.connect(self._remove_structure)
-        tools.addWidget(self.remove_structure_button)
         self.collision_check = QCheckBox("충돌 표시")
         self.collision_check.setChecked(True)
         self.collision_check.toggled.connect(self.canvas.set_show_collision)
         tools.addWidget(self.collision_check)
         tools.addStretch(1)
-        layout.addLayout(tools)
+        self.zoom_out_button = QPushButton("−")
+        self.zoom_out_button.setFixedWidth(30)
+        self.zoom_out_button.setToolTip("맵 축소. 맵 위에서 마우스 휠로도 조절합니다.")
+        self.zoom_out_button.clicked.connect(lambda: self._zoom_center(-120))
+        tools.addWidget(self.zoom_out_button)
+        self.zoom_label = QLabel("100%")
+        self.zoom_label.setMinimumWidth(52)
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.zoom_label.setToolTip("칸을 화면에 그리는 배율입니다. 맵 데이터 크기는 바뀌지 않습니다.")
+        tools.addWidget(self.zoom_label)
+        self.zoom_in_button = QPushButton("+")
+        self.zoom_in_button.setFixedWidth(30)
+        self.zoom_in_button.setToolTip("맵 확대. 맵 위에서 마우스 휠로도 조절합니다.")
+        self.zoom_in_button.clicked.connect(lambda: self._zoom_center(120))
+        tools.addWidget(self.zoom_in_button)
+        self.zoom_fit_button = QPushButton("전체 보기")
+        self.zoom_fit_button.setToolTip("맵 전체가 화면에 들어오도록 맞춥니다.")
+        self.zoom_fit_button.clicked.connect(self._zoom_fit)
+        tools.addWidget(self.zoom_fit_button)
+        self.zoom_reset_button = QPushButton("100%")
+        self.zoom_reset_button.clicked.connect(lambda: self._set_zoom(1.0))
+        tools.addWidget(self.zoom_reset_button)
+        map_column.addLayout(tools)
 
+        self.map_scroll = QScrollArea()
+        self.map_scroll.setWidgetResizable(False)
+        self.map_scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.map_scroll.setWidget(self.canvas)
+        self.map_scroll.viewport().installEventFilter(self)
+        map_column.addWidget(self.map_scroll, 1)
+
+        self.summary = QLabel(
+            "휠: 확대·축소   가운데 버튼 끌기: 화면 이동   "
+            "오른쪽 클릭/Delete: 구조물 지우기"
+        )
+        self.summary.setObjectName("hint")
+        self.summary.setWordWrap(True)
+        map_column.addWidget(self.summary)
+        layout.addLayout(map_column, 1)
+
+        side = QWidget()
+        panel = QVBoxLayout(side)
+        panel.setContentsMargins(0, 0, 4, 0)
+        panel.setSpacing(8)
+
+        tileset_box = QGroupBox("바닥 타일셋")
+        tileset_layout = QVBoxLayout(tileset_box)
+        tileset_buttons = QHBoxLayout()
+        self.load_tileset_button = QPushButton("불러오기")
+        self.load_tileset_button.clicked.connect(self._load_tileset)
+        tileset_buttons.addWidget(self.load_tileset_button)
+        self.remove_tileset_button = QPushButton("빼기")
+        self.remove_tileset_button.setToolTip("맵에 불러 둔 타일셋을 뺍니다. 그 타일셋으로 칠한 바닥도 지워집니다.")
+        self.remove_tileset_button.clicked.connect(self._remove_tileset)
+        tileset_buttons.addWidget(self.remove_tileset_button)
+        tileset_layout.addLayout(tileset_buttons)
         self.palette_group = QButtonGroup(self)
         self.palette_group.setExclusive(True)
         self.palette_group.idClicked.connect(self._select_terrain)
         self.palette_host = QWidget()
-        self.palette_layout = QHBoxLayout(self.palette_host)
-        self.palette_layout.setContentsMargins(4, 4, 4, 4)
+        self.palette_layout = QGridLayout(self.palette_host)
+        self.palette_layout.setContentsMargins(0, 0, 0, 0)
+        self.palette_layout.setSpacing(4)
+        self.palette_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.palette_host.setStyleSheet(
             "QToolButton { border: 2px solid #3a3a3a; border-radius: 4px; background: #1b1b1e; }"
             "QToolButton:checked { border: 2px solid #f2c14e; }"
         )
-        self.palette_scroll = QScrollArea()
-        self.palette_scroll.setWidgetResizable(True)
-        self.palette_scroll.setFixedHeight(92)
-        self.palette_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.palette_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.palette_scroll.setWidget(self.palette_host)
-        layout.addWidget(self.palette_scroll)
+        tileset_layout.addWidget(self.palette_host)
+        panel.addWidget(tileset_box)
         self._fill_icons(0)
 
+        prop_box = QGroupBox("구조물")
+        prop_layout = QVBoxLayout(prop_box)
+        prop_buttons = QHBoxLayout()
+        self.load_structure_button = QPushButton("불러오기")
+        self.load_structure_button.clicked.connect(self._load_structure)
+        prop_buttons.addWidget(self.load_structure_button)
+        self.remove_structure_button = QPushButton("빼기")
+        self.remove_structure_button.setToolTip("맵에 불러 둔 구조물을 뺍니다. 맵에 놓은 복사본도 지워집니다.")
+        self.remove_structure_button.clicked.connect(self._remove_structure)
+        prop_buttons.addWidget(self.remove_structure_button)
+        prop_layout.addLayout(prop_buttons)
         self.prop_group = QButtonGroup(self)
         self.prop_group.setExclusive(True)
         self.prop_group.idClicked.connect(self._select_prop)
         self.prop_host = QWidget()
-        self.prop_layout = QHBoxLayout(self.prop_host)
-        self.prop_layout.setContentsMargins(4, 4, 4, 4)
+        self.prop_layout = QGridLayout(self.prop_host)
+        self.prop_layout.setContentsMargins(0, 0, 0, 0)
+        self.prop_layout.setSpacing(4)
+        self.prop_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.prop_host.setStyleSheet(
             "QToolButton { border: 2px solid #3a3a3a; border-radius: 4px; background: #1b1b1e; }"
             "QToolButton:checked { border: 2px solid #8fd18f; }"
         )
-        self.prop_scroll = QScrollArea()
-        self.prop_scroll.setWidgetResizable(True)
-        self.prop_scroll.setFixedHeight(92)
-        self.prop_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.prop_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.prop_scroll.setWidget(self.prop_host)
-        layout.addWidget(self.prop_scroll)
-        mask_row = QHBoxLayout()
-        mask_row.addWidget(QLabel("선택 구조물 통과"))
+        prop_layout.addWidget(self.prop_host)
+        prop_layout.addWidget(QLabel("선택 구조물 통과 칸"))
         self.block_grid = FootprintGrid()
         self.block_grid.changed.connect(self._apply_prop_mask)
-        mask_row.addWidget(self.block_grid)
+        prop_layout.addWidget(self.block_grid, 0, Qt.AlignmentFlag.AlignLeft)
         self.mask_save_button = QPushButton("막힘을 보관함에 저장")
         self.mask_save_button.clicked.connect(self._save_prop_mask)
         self.mask_save_button.setEnabled(False)
-        mask_row.addWidget(self.mask_save_button)
-        mask_row.addStretch(1)
-        layout.addLayout(mask_row)
+        prop_layout.addWidget(self.mask_save_button)
+        panel.addWidget(prop_box)
         self._fill_prop_icons(0)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(False)
-        scroll.setWidget(self.canvas)
-        layout.addWidget(scroll, 1)
+        npc_box = QGroupBox("NPC")
+        npc_layout = QVBoxLayout(npc_box)
+        npc_buttons = QHBoxLayout()
+        self.load_npc_button = QPushButton("불러오기")
+        self.load_npc_button.clicked.connect(self._load_npc)
+        npc_buttons.addWidget(self.load_npc_button)
+        self.remove_npc_button = QPushButton("빼기")
+        self.remove_npc_button.setToolTip("맵에 불러 둔 NPC를 뺍니다. 맵에 놓은 NPC도 지워집니다.")
+        self.remove_npc_button.clicked.connect(self._remove_npc)
+        npc_buttons.addWidget(self.remove_npc_button)
+        npc_layout.addLayout(npc_buttons)
+        self.npc_group = QButtonGroup(self)
+        self.npc_group.setExclusive(True)
+        self.npc_group.idClicked.connect(self._select_npc)
+        self.npc_host = QWidget()
+        self.npc_layout = QGridLayout(self.npc_host)
+        self.npc_layout.setContentsMargins(0, 0, 0, 0)
+        self.npc_layout.setSpacing(4)
+        self.npc_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.npc_host.setStyleSheet(
+            "QToolButton { border: 2px solid #3a3a3a; border-radius: 4px; background: #1b1b1e; }"
+            "QToolButton:checked { border: 2px solid #6ab0e0; }"
+        )
+        npc_layout.addWidget(self.npc_host)
+        panel.addWidget(npc_box)
+        self._fill_npc_icons(0)
 
-        size_row = QHBoxLayout()
-        self.width_spin = QSpinBox()
-        self.height_spin = QSpinBox()
-        for spin, value in ((self.width_spin, DEFAULT_WIDTH), (self.height_spin, DEFAULT_HEIGHT)):
-            spin.setRange(8, 128)
-            spin.setValue(value)
-        self.resize_button = QPushButton("크기 적용")
-        self.resize_button.clicked.connect(self._resize_map)
-        size_row.addWidget(QLabel("가로"))
-        size_row.addWidget(self.width_spin)
-        size_row.addWidget(QLabel("세로"))
-        size_row.addWidget(self.height_spin)
-        size_row.addWidget(self.resize_button)
-        size_row.addStretch(1)
-        layout.addLayout(size_row)
-
-        open_row = QHBoxLayout()
+        file_box = QGroupBox("맵 파일")
+        file_layout = QGridLayout(file_box)
         self.map_combo = QComboBox()
         self.open_button = QPushButton("맵 열기")
         self.open_button.clicked.connect(self._open_saved)
@@ -517,33 +752,112 @@ class MapEditor(QWidget):
         self.reset_loaded_button = QPushButton("불러온 것 비우기")
         self.reset_loaded_button.setToolTip("이 맵에 불러 둔 타일셋과 구조물, 칠한 바닥, 놓은 구조물을 비웁니다. 맵 크기는 유지됩니다.")
         self.reset_loaded_button.clicked.connect(self._reset_loaded)
-        open_row.addWidget(self.map_combo, 1)
-        open_row.addWidget(self.open_button)
-        open_row.addWidget(self.new_map_button)
-        open_row.addWidget(self.reset_loaded_button)
-        layout.addLayout(open_row)
-        self._reload_maps()
-
-        save_row = QHBoxLayout()
+        self.width_spin = QSpinBox()
+        self.height_spin = QSpinBox()
+        for spin, value in ((self.width_spin, DEFAULT_WIDTH), (self.height_spin, DEFAULT_HEIGHT)):
+            spin.setRange(8, 128)
+            spin.setValue(value)
+        self.resize_button = QPushButton("크기 적용")
+        self.resize_button.clicked.connect(self._resize_map)
+        size_row = QHBoxLayout()
+        size_row.addWidget(QLabel("가로"))
+        size_row.addWidget(self.width_spin)
+        size_row.addWidget(QLabel("세로"))
+        size_row.addWidget(self.height_spin)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("맵 이름")
         self.save_button = QPushButton("맵 저장")
         self.save_button.clicked.connect(self._save)
         self.test_button = QPushButton("필드에서 시험")
         self.test_button.clicked.connect(self._test)
-        save_row.addWidget(self.name_edit, 1)
-        save_row.addWidget(self.save_button)
-        save_row.addWidget(self.test_button)
-        layout.addLayout(save_row)
+        file_layout.addWidget(self.map_combo, 0, 0)
+        file_layout.addWidget(self.open_button, 0, 1)
+        file_layout.addWidget(self.new_map_button, 1, 0)
+        file_layout.addWidget(self.reset_loaded_button, 1, 1)
+        file_layout.addLayout(size_row, 2, 0, 1, 2)
+        file_layout.addWidget(self.resize_button, 3, 0, 1, 2)
+        file_layout.addWidget(self.name_edit, 4, 0, 1, 2)
+        file_layout.addWidget(self.save_button, 5, 0)
+        file_layout.addWidget(self.test_button, 5, 1)
+        panel.addWidget(file_box)
+        self._reload_maps()
 
-        self.summary = QLabel(
-            "「구조물 불러오기」의 아이콘을 고른 뒤 구조물 놓기로 칸 위에 올립니다. "
-            "이미 놓인 구조물과 이미 칠한 바닥은 다른 것을 불러도 바뀌지 않습니다."
-        )
-        self.summary.setObjectName("hint")
-        self.summary.setWordWrap(True)
-        layout.addWidget(self.summary)
+        panel.addStretch(1)
+
+        side_scroll = QScrollArea()
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        side_scroll.setFixedWidth(SIDE_PANEL_WIDTH)
+        side_scroll.setWidget(side)
+        layout.addWidget(side_scroll)
+
         self.canvas.changed.connect(self._sync_label)
+        self._sync_zoom_label()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self.map_scroll.viewport() and event.type() == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
+            delta = event.angleDelta().y()
+            if delta and self._map is not None:
+                anchor = self.canvas.mapFrom(self.map_scroll.viewport(), event.position().toPoint())
+                self._zoom_about(anchor, delta)
+                return True
+        return super().eventFilter(watched, event)
+
+    def _pan_by(self, delta: QPoint) -> None:
+        horizontal = self.map_scroll.horizontalScrollBar()
+        vertical = self.map_scroll.verticalScrollBar()
+        horizontal.setValue(horizontal.value() - delta.x())
+        vertical.setValue(vertical.value() - delta.y())
+
+    def _set_zoom(self, zoom: float) -> None:
+        viewport = self.map_scroll.viewport()
+        center = self.canvas.mapFrom(viewport, QPoint(viewport.width() // 2, viewport.height() // 2))
+        horizontal = self.map_scroll.horizontalScrollBar()
+        vertical = self.map_scroll.verticalScrollBar()
+        scroll_x = horizontal.value()
+        scroll_y = vertical.value()
+        old, new = self.canvas.set_zoom(zoom)
+        self._sync_zoom_label()
+        if old == new or old <= 0:
+            return
+        ratio = new / old
+        horizontal.setValue(int(round(center.x() * ratio - (center.x() - scroll_x))))
+        vertical.setValue(int(round(center.y() * ratio - (center.y() - scroll_y))))
+
+    def _zoom_fit(self) -> None:
+        game_map = self._map
+        if game_map is None:
+            return
+        viewport = self.map_scroll.viewport()
+        fit_x = viewport.width() / (game_map.width * game_map.tile_size)
+        fit_y = viewport.height() / (game_map.height * game_map.tile_size)
+        self._set_zoom(min(fit_x, fit_y))
+
+    def _sync_zoom_label(self) -> None:
+        percent = self.canvas.zoom_percent()
+        self.zoom_label.setText(f"{percent}%")
+        at_min = percent <= int(VIEW_ZOOM_MIN * 100)
+        at_max = percent >= int(VIEW_ZOOM_MAX * 100)
+        self.zoom_out_button.setEnabled(not at_min)
+        self.zoom_in_button.setEnabled(not at_max)
+
+    def _zoom_center(self, delta_y: int) -> None:
+        viewport = self.map_scroll.viewport()
+        center = QPoint(viewport.width() // 2, viewport.height() // 2)
+        self._zoom_about(self.canvas.mapFrom(viewport, center), delta_y)
+
+    def _zoom_about(self, anchor: QPoint, delta_y: int) -> None:
+        horizontal = self.map_scroll.horizontalScrollBar()
+        vertical = self.map_scroll.verticalScrollBar()
+        scroll_x = horizontal.value()
+        scroll_y = vertical.value()
+        old, new = self.canvas.step_zoom(delta_y)
+        self._sync_zoom_label()
+        if old == new or old <= 0:
+            return
+        ratio = new / old
+        horizontal.setValue(int(round(anchor.x() * ratio - (anchor.x() - scroll_x))))
+        vertical.setValue(int(round(anchor.y() * ratio - (anchor.y() - scroll_y))))
 
     def _save(self) -> None:
         game_map = self._map
@@ -641,6 +955,25 @@ class MapEditor(QWidget):
         self._refresh_palettes(self.palette_group.checkedId(), next_id, prefer="prop")
         self.summary.setText(f"'{name}' 구조물을 맵에서 뺐습니다. 저장본은 보관함에 남아 있습니다.")
 
+    def _remove_npc(self) -> None:
+        game_map = self._map
+        npc_id = self.npc_group.checkedId()
+        if game_map is None or npc_id < 1 or npc_id > len(game_map.npc_defs):
+            QMessageBox.information(self, "NPC 빼기", "뺄 NPC 아이콘을 고르세요.")
+            return
+        name = game_map.npc_defs[npc_id - 1].name
+        answer = QMessageBox.question(
+            self,
+            "NPC 빼기",
+            f"'{name}' NPC를 이 맵에서 뺄까요? 맵에 놓은 NPC도 지워집니다.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        game_map.remove_npc_def(npc_id)
+        self.canvas.set_map(game_map)
+        self._fill_npc_icons(min(npc_id, len(game_map.npc_defs)))
+        self.summary.setText(f"'{name}' NPC를 맵에서 뺐습니다. 저장본은 보관함에 남아 있습니다.")
+
     def _reset_loaded(self) -> None:
         game_map = self._map
         if game_map is None or not self._has_work():
@@ -657,6 +990,7 @@ class MapEditor(QWidget):
         self.canvas.set_map(game_map)
         self._fill_icons(0)
         self._fill_prop_icons(0)
+        self._fill_npc_icons(0)
         self._set_brush("floor")
         self.summary.setText("불러온 타일셋과 구조물을 비웠습니다. 맵 크기는 그대로입니다.")
 
@@ -682,7 +1016,7 @@ class MapEditor(QWidget):
         game_map = self._map
         if game_map is None:
             return False
-        return bool(game_map.terrains or game_map.props or any(game_map.corners))
+        return bool(game_map.terrains or game_map.props or game_map.npc_defs or any(game_map.corners))
 
     def _open_saved(self) -> None:
         name = str(self.map_combo.currentData() or "")
@@ -737,10 +1071,94 @@ class MapEditor(QWidget):
             source=saved.name,
             reuse=True,
             blocked=list(saved.blocked or []),
+            picture_width=saved.picture_width,
+            picture_height=saved.picture_height,
         )
         self.canvas.set_map(game_map)
         self._fill_prop_icons(prop_id)
         self._enter_prop(prop_id)
+
+    def _load_npc(self) -> None:
+        dialog = NpcPicker(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.chosen:
+            return
+        try:
+            saved = load_saved_npc(dialog.chosen)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            QMessageBox.warning(self, "NPC", str(exc))
+            return
+        self._ensure_map()
+        game_map = self._map
+        if game_map is None:
+            return
+        settings = saved.settings
+        npc_id = game_map.add_npc(
+            name=saved.name,
+            source=saved.name,
+            behavior=settings.behavior,
+            speed=settings.speed,
+            facing=settings.facing,
+            width_tiles=settings.width_tiles,
+            height_tiles=settings.height_tiles,
+            picture_width=settings.picture_width,
+            picture_height=settings.picture_height,
+            idle=saved.idle,
+            walk=saved.walk,
+            dialogue_face=saved.dialogue_face_image,
+            reuse=True,
+        )
+        self.canvas.set_map(game_map)
+        self._fill_npc_icons(npc_id)
+        self._enter_npc(npc_id)
+
+    def _fill_npc_icons(self, selected: int) -> None:
+        while self.npc_layout.count():
+            item = self.npc_layout.takeAt(0)
+            widget = item.widget()
+            if widget is None:
+                continue
+            if isinstance(widget, QToolButton):
+                self.npc_group.removeButton(widget)
+            widget.deleteLater()
+        game_map = self._map
+        if game_map is None or not game_map.npc_defs:
+            self.npc_layout.addWidget(QLabel("불러온 NPC가 없습니다"), 0, 0, 1, PALETTE_COLUMNS)
+            self.canvas.set_npc(0)
+            return
+        chosen = selected if 1 <= selected <= len(game_map.npc_defs) else len(game_map.npc_defs)
+        for index, npc in enumerate(game_map.npc_defs, start=1):
+            button = QToolButton()
+            button.setCheckable(True)
+            image = npc.idle.get("S") or next(iter(npc.idle.values()), None)
+            if image is not None:
+                button.setIcon(_tile_icon(image))
+            else:
+                button.setText(npc.name)
+            button.setIconSize(QSize(64, 64))
+            button.setToolTip(npc.name)
+            button.setFixedSize(72, 72)
+            self.npc_group.addButton(button, index)
+            self.npc_layout.addWidget(button, (index - 1) // PALETTE_COLUMNS, (index - 1) % PALETTE_COLUMNS)
+        self._check_group(self.npc_group, chosen)
+        self.canvas.set_npc(chosen)
+
+    def _select_npc(self, npc_id: int) -> None:
+        self._enter_npc(npc_id)
+
+    def _enter_npc(self, npc_id: int) -> None:
+        self._clear_group(self.palette_group)
+        self._clear_group(self.prop_group)
+        self.canvas.set_terrain(0)
+        self.canvas.set_prop(0)
+        self._sync_mask_grid(0)
+        self._check_group(self.npc_group, npc_id)
+        self.canvas.set_npc(npc_id)
+        self._set_brush("npc")
+        game_map = self._map
+        name = "NPC"
+        if game_map is not None and 1 <= npc_id <= len(game_map.npc_defs):
+            name = game_map.npc_defs[npc_id - 1].name
+        self.summary.setText(f"'{name}' NPC를 놓습니다. 오른쪽 클릭/Delete로 지웁니다.")
 
     def _fill_prop_icons(self, selected: int) -> None:
         while self.prop_layout.count():
@@ -753,7 +1171,7 @@ class MapEditor(QWidget):
             widget.deleteLater()
         game_map = self._map
         if game_map is None or not game_map.props:
-            self.prop_layout.addWidget(QLabel("불러온 구조물이 없습니다"))
+            self.prop_layout.addWidget(QLabel("불러온 구조물이 없습니다"), 0, 0, 1, PALETTE_COLUMNS)
             self.canvas.set_prop(0)
             self._sync_mask_grid(0)
             return
@@ -766,8 +1184,7 @@ class MapEditor(QWidget):
             button.setToolTip(f"{prop.name} · {prop.width_tiles}×{prop.height_tiles}")
             button.setFixedSize(72, 72)
             self.prop_group.addButton(button, index)
-            self.prop_layout.addWidget(button)
-        self.prop_layout.addStretch(1)
+            self.prop_layout.addWidget(button, (index - 1) // PALETTE_COLUMNS, (index - 1) % PALETTE_COLUMNS)
         chosen_button = self.prop_group.button(chosen)
         self.prop_group.blockSignals(True)
         if chosen_button is not None:
@@ -840,7 +1257,7 @@ class MapEditor(QWidget):
             widget.deleteLater()
         game_map = self._map
         if game_map is None or not game_map.terrains:
-            self.palette_layout.addWidget(QLabel("불러온 타일셋이 없습니다"))
+            self.palette_layout.addWidget(QLabel("불러온 타일셋이 없습니다"), 0, 0, 1, PALETTE_COLUMNS)
             self.canvas.set_terrain(0)
             return
         chosen = selected if any(index == selected for index in range(1, len(game_map.terrains) + 1)) else len(game_map.terrains)
@@ -852,8 +1269,7 @@ class MapEditor(QWidget):
             button.setToolTip(terrain.name)
             button.setFixedSize(72, 72)
             self.palette_group.addButton(button, index)
-            self.palette_layout.addWidget(button)
-        self.palette_layout.addStretch(1)
+            self.palette_layout.addWidget(button, (index - 1) // PALETTE_COLUMNS, (index - 1) % PALETTE_COLUMNS)
         self._check_group(self.palette_group, chosen)
         self.canvas.set_terrain(chosen)
 
@@ -862,7 +1278,9 @@ class MapEditor(QWidget):
 
     def _enter_terrain(self, terrain_id: int) -> None:
         self._clear_group(self.prop_group)
+        self._clear_group(self.npc_group)
         self.canvas.set_prop(0)
+        self.canvas.set_npc(0)
         self._sync_mask_grid(0)
         self._check_group(self.palette_group, terrain_id)
         self.canvas.set_terrain(terrain_id)
@@ -875,7 +1293,9 @@ class MapEditor(QWidget):
 
     def _enter_prop(self, prop_id: int) -> None:
         self._clear_group(self.palette_group)
+        self._clear_group(self.npc_group)
         self.canvas.set_terrain(0)
+        self.canvas.set_npc(0)
         self._check_group(self.prop_group, prop_id)
         self.canvas.set_prop(prop_id)
         self._sync_mask_grid(prop_id)
@@ -919,7 +1339,9 @@ class MapEditor(QWidget):
         game_map = self._map
         if brush in FLOOR_BRUSHES:
             self._clear_group(self.prop_group)
+            self._clear_group(self.npc_group)
             self.canvas.set_prop(0)
+            self.canvas.set_npc(0)
             self._sync_mask_grid(0)
             if self.palette_group.checkedId() < 1 and game_map is not None and game_map.terrains:
                 terrain_id = len(game_map.terrains)
@@ -927,12 +1349,24 @@ class MapEditor(QWidget):
                 self.canvas.set_terrain(terrain_id)
         elif brush in PROP_BRUSHES:
             self._clear_group(self.palette_group)
+            self._clear_group(self.npc_group)
             self.canvas.set_terrain(0)
+            self.canvas.set_npc(0)
             if self.prop_group.checkedId() < 1 and game_map is not None and game_map.props:
                 prop_id = len(game_map.props)
                 self._check_group(self.prop_group, prop_id)
                 self.canvas.set_prop(prop_id)
                 self._sync_mask_grid(prop_id)
+        elif brush in NPC_BRUSHES:
+            self._clear_group(self.palette_group)
+            self._clear_group(self.prop_group)
+            self.canvas.set_terrain(0)
+            self.canvas.set_prop(0)
+            self._sync_mask_grid(0)
+            if self.npc_group.checkedId() < 1 and game_map is not None and game_map.npc_defs:
+                npc_id = len(game_map.npc_defs)
+                self._check_group(self.npc_group, npc_id)
+                self.canvas.set_npc(npc_id)
 
     def _reload_maps(self, select: str | None = None) -> None:
         current = select or str(self.map_combo.currentData() or "")
@@ -970,6 +1404,9 @@ class MapEditor(QWidget):
         if self.canvas._brush in PROP_BRUSHES:
             chosen = self.prop_group.checkedButton()
             tool = f"구조물 {chosen.toolTip()}" if chosen is not None else "구조물"
+        elif self.canvas._brush in NPC_BRUSHES:
+            chosen = self.npc_group.checkedButton()
+            tool = f"NPC {chosen.toolTip()}" if chosen is not None else "NPC"
         elif self.canvas._brush in FLOOR_BRUSHES:
             chosen = self.palette_group.checkedButton()
             tool = f"바닥 {chosen.toolTip()}" if chosen is not None else "바닥"
@@ -1013,11 +1450,45 @@ def _tile_icon(image) -> QIcon:
     return QIcon(_pixmap(canvas))
 
 
+def _picture_target(game_map: GameMap, anchor_x: int, anchor_y: int, prop, size: int) -> QRectF:
+    left, top, width, height = game_map.picture_rect(anchor_x, anchor_y, prop)
+    return QRectF(left * size, top * size, width * size, height * size)
+
+
 def _pixmap(image) -> QPixmap:
     rgba = image.convert("RGBA")
     data = rgba.tobytes("raw", "RGBA")
     qimage = QImage(data, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888)
     return QPixmap.fromImage(qimage.copy())
+
+
+def _npc_pixmap(npc) -> QPixmap | None:
+    pixmap, _content, _sizes = _npc_pixmap_with_bounds(npc)
+    return pixmap
+
+
+def _npc_frame_sizes(npc) -> list[tuple[float, float]]:
+    sizes: list[tuple[float, float]] = []
+    images: list = list(npc.idle.values())
+    for frames in (npc.walk or {}).values():
+        images.extend(frames)
+    for image in images:
+        rgba = image.convert("RGBA")
+        box = rgba.getchannel("A").point(lambda value: 255 if value >= 16 else 0).getbbox()
+        if box is not None:
+            sizes.append((float(box[2] - box[0]), float(box[3] - box[1])))
+    return sizes
+
+
+def _npc_pixmap_with_bounds(npc) -> tuple[QPixmap | None, QRectF | None, list[tuple[float, float]]]:
+    image = npc.idle.get("S") or next(iter(npc.idle.values()), None)
+    sizes = _npc_frame_sizes(npc)
+    if image is None:
+        return None, None, sizes
+    rgba = image.convert("RGBA")
+    box = rgba.getchannel("A").point(lambda value: 255 if value >= 16 else 0).getbbox()
+    content = None if box is None else QRectF(box[0], box[1], box[2] - box[0], box[3] - box[1])
+    return _pixmap(rgba), content, sizes
 
 
 class TilesetPicker(QDialog):
@@ -1070,6 +1541,44 @@ class StructurePicker(QDialog):
         entries = list_saved_structures()
         if not entries:
             layout.addWidget(QLabel("저장된 구조물이 없습니다. 구조물 탭에서 만든 뒤 저장하세요."))
+            close = QPushButton("닫기")
+            close.clicked.connect(self.reject)
+            layout.addWidget(close)
+            return
+        host = QWidget()
+        grid = QGridLayout(host)
+        for index, (name, preview) in enumerate(entries):
+            button = QToolButton()
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            button.setIcon(QIcon(_pixmap(preview)))
+            button.setIconSize(QSize(72, 72))
+            button.setText(name)
+            button.setToolTip(name)
+            button.setFixedSize(108, 112)
+            button.clicked.connect(lambda _checked=False, picked=name: self._choose(picked))
+            grid.addWidget(button, index // 5, index % 5)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(host)
+        layout.addWidget(scroll)
+
+    def _choose(self, name: str) -> None:
+        self.chosen = name
+        self.accept()
+
+
+class NpcPicker(QDialog):
+    """Square previews of saved NPCs. Choosing one does not place it."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("NPC 불러오기")
+        self.chosen = ""
+        self.resize(560, 420)
+        layout = QVBoxLayout(self)
+        entries = list_saved_npcs()
+        if not entries:
+            layout.addWidget(QLabel("저장된 NPC가 없습니다. NPC 탭에서 만든 뒤 저장하세요."))
             close = QPushButton("닫기")
             close.clicked.connect(self.reject)
             layout.addWidget(close)

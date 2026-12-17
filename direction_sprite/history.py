@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 from direction_sprite.generator import FrameFile, GenerationResult
 from direction_sprite.layout import CAMERAS
-from direction_sprite.walk import WalkFrame, WalkResult
+from direction_sprite.walk import MOTIONS, WalkFrame, WalkResult
+
+EXTRA_MOTIONS = ("run", "jump", "attack", "special")
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,7 @@ class RecentSheet:
     camera: str
     has_walk: bool
     action_ids: tuple[str, ...]
+    motion_kinds: tuple[str, ...] = ()
 
     def label(self) -> str:
         stamp = _pretty_time(self.folder.name, self.modified)
@@ -27,6 +30,7 @@ class RecentSheet:
         extras: list[str] = []
         if self.has_walk:
             extras.append("걷기")
+        extras.extend(MOTIONS[kind].label for kind in self.motion_kinds)
         if self.action_ids:
             extras.append("행동")
         suffix = f" · {', '.join(extras)}" if extras else ""
@@ -39,6 +43,7 @@ class LoadedSheet:
     walk: WalkResult | None
     actions: dict[str, list[Path]]
     action_labels: dict[str, str]
+    motions: dict[str, WalkResult] = field(default_factory=dict)
 
 
 def list_recent_sheets(output_dir: Path, limit: int = 15) -> list[RecentSheet]:
@@ -63,6 +68,9 @@ def list_recent_sheets(output_dir: Path, limit: int = 15) -> list[RecentSheet]:
                 camera=str(data.get("camera") or "side"),
                 has_walk=(folder / "walk" / "manifest.json").is_file(),
                 action_ids=action_ids,
+                motion_kinds=tuple(
+                    kind for kind in EXTRA_MOTIONS if (folder / kind / "manifest.json").is_file()
+                ),
             )
         )
     found.sort(key=lambda sheet: sheet.modified, reverse=True)
@@ -103,11 +111,16 @@ def load_recent_sheet(folder: Path) -> LoadedSheet:
         count=int(data.get("directions") or (8 if any(frame.code == "SW" for frame in frames) else 4)),
         camera=str(data.get("camera") or "side"),
     )
-    return LoadedSheet(result, _load_walk(folder, result.count), *_load_actions(folder))
+    motions = {
+        kind: loaded
+        for kind in EXTRA_MOTIONS
+        if (loaded := _load_motion(folder, result.count, kind)) is not None
+    }
+    return LoadedSheet(result, _load_motion(folder, result.count), *_load_actions(folder), motions)
 
 
-def _load_walk(folder: Path, count: int) -> WalkResult | None:
-    manifest_path = folder / "walk" / "manifest.json"
+def _load_motion(folder: Path, count: int, kind: str = "walk") -> WalkResult | None:
+    manifest_path = folder / kind / "manifest.json"
     if not manifest_path.is_file():
         return None
     try:
@@ -116,7 +129,7 @@ def _load_walk(folder: Path, count: int) -> WalkResult | None:
         return None
     frames: list[WalkFrame] = []
     for item in data.get("frames") or []:
-        path = folder / "walk" / "frames" / str(item.get("file") or "")
+        path = folder / kind / "frames" / str(item.get("file") or "")
         if not path.is_file():
             continue
         frames.append(
@@ -130,8 +143,8 @@ def _load_walk(folder: Path, count: int) -> WalkResult | None:
         )
     if not frames:
         return None
-    sheet_path = folder / "walk" / "walk_sheet.png"
-    zip_path = folder / "walk" / "walk_sheet.zip"
+    sheet_path = folder / kind / f"{kind}_sheet.png"
+    zip_path = folder / kind / f"{kind}_sheet.zip"
     return WalkResult(
         output_dir=folder,
         sheet_path=sheet_path if sheet_path.is_file() else None,
@@ -139,6 +152,7 @@ def _load_walk(folder: Path, count: int) -> WalkResult | None:
         errors={str(key): str(value) for key, value in (data.get("errors") or {}).items()},
         zip_path=zip_path if zip_path.is_file() else None,
         count=int(data.get("directions") or count),
+        kind=kind,
     )
 
 

@@ -10,6 +10,7 @@ from PIL import Image
 from PyQt6.QtCore import QEvent, Qt
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QPixmap
 from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -35,33 +36,64 @@ from PyQt6.QtWidgets import (
 )
 
 from direction_sprite.actions import ACTION_BY_ID, ACTIONS, ActionResult
-from direction_sprite.config import IMAGE_MODELS, IMAGE_QUALITIES, IMAGE_SIZES, AppConfig
+from direction_sprite.config import CLEANUP_STRENGTHS, IMAGE_MODELS, IMAGE_QUALITIES, IMAGE_SIZES, AppConfig
 from direction_sprite.generator import GenerationResult, export_job_zip
 from direction_sprite.history import list_recent_sheets, load_recent_sheet
 from direction_sprite.layout import CAMERAS, walk_order
-from direction_sprite.library import character_exists, list_characters, load_character, save_character
+from direction_sprite.library import (
+    character_exists,
+    list_characters,
+    load_character,
+    save_character,
+    stage_character_for_edit,
+)
+from direction_sprite.sheet import CLEAN_LABELS
 from direction_sprite.tileset import TilesetResult, load_tileset
-from direction_sprite.structure import StructureResult, StructureSettings, load_structure
+from direction_sprite.structure import FIT_CONTAIN, StructureResult, StructureSettings, load_structure
 from direction_sprite.ui.structure_panel import StructurePanel
+from direction_sprite.ui.npc_panel import NpcPanel
 from direction_sprite.ui.field_view import FieldView
 from direction_sprite.ui.map_editor import MapEditor
 from direction_sprite.ui.settings_dialog import SettingsDialog
 from direction_sprite.ui.tileset_panel import TilesetPanel
-from direction_sprite.ui.workers import ActionWorker, GenerateWorker, StructureWorker, TilesetWorker, WalkWorker
-from direction_sprite.walk import WalkResult
+from direction_sprite.ui.world_panel import WorldPanel
+from direction_sprite.npc_gen import NpcBaseResult, NpcIdleResult, NpcWalkResult
+from direction_sprite.ui.workers import (
+    ActionWorker,
+    CleanupWorker,
+    GenerateWorker,
+    NpcBaseWorker,
+    NpcIdleWorker,
+    NpcWalkWorker,
+    StructureWorker,
+    TilesetWorker,
+    WalkWorker,
+)
+from direction_sprite.walk import (
+    CARDINAL_CODES,
+    MIRROR_SOURCES,
+    MOTIONS,
+    WalkResult,
+    generated_codes,
+)
+
+EXTRA_MOTIONS = ("run", "jump", "attack", "special")
+ATTACK_NOTE_KINDS = ("attack", "special")
 from direction_sprite.worldmap import GameMap, list_maps, load_map
 
 IMAGE_FILTER = "이미지 (*.png *.jpg *.jpeg *.webp)"
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MOVEMENT_KEYS = {
     Qt.Key.Key_W,
-    Qt.Key.Key_A,
-    Qt.Key.Key_S,
     Qt.Key.Key_D,
     Qt.Key.Key_Up,
     Qt.Key.Key_Down,
     Qt.Key.Key_Left,
     Qt.Key.Key_Right,
+}
+ATTACK_KEYS = {
+    Qt.Key.Key_A: "attack",
+    Qt.Key.Key_S: "special",
 }
 ACTION_KEYS = {
     Qt.Key.Key_1: "wave",
@@ -77,7 +109,7 @@ class DropLabel(QLabel):
         self._on_file = on_file
         self.setObjectName("drop")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumSize(280, 280)
+        self.setMinimumSize(200, 200)
         self.setAcceptDrops(True)
         self.setWordWrap(True)
 
@@ -103,12 +135,17 @@ class MainWindow(QMainWindow):
         self._reference: Path | None = None
         self._result: GenerationResult | None = None
         self._walk: WalkResult | None = None
+        self._motions: dict[str, WalkResult] = {}
         self._actions: ActionResult | None = None
         self._worker: GenerateWorker | None = None
         self._walk_worker: WalkWorker | None = None
         self._action_worker: ActionWorker | None = None
         self._tileset_worker: TilesetWorker | None = None
         self._structure_worker: StructureWorker | None = None
+        self._npc_base_worker: NpcBaseWorker | None = None
+        self._npc_idle_worker: NpcIdleWorker | None = None
+        self._npc_walk_worker: NpcWalkWorker | None = None
+        self._cleanup_worker: CleanupWorker | None = None
         self._frame_labels: list[QLabel] = []
 
         self.setWindowTitle("스프라이트 · 맵 메이커")
@@ -119,6 +156,7 @@ class MainWindow(QMainWindow):
         self._reload_recent_list()
         self.tileset_panel.reload_recent(self._config.resolved_output_dir())
         self.structure_panel.reload_recent(self._config.resolved_output_dir())
+        self.npc_panel.reload_recent(self._config.resolved_output_dir())
         self._reload_map_list()
         app = QApplication.instance()
         if app is not None:
@@ -129,10 +167,16 @@ class MainWindow(QMainWindow):
         controls = QScrollArea()
         controls.setWidgetResizable(True)
         controls.setMinimumWidth(340)
+        controls.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         controls.setWidget(self._build_controls())
+        self.controls_scroll = controls
         splitter.addWidget(controls)
         splitter.addWidget(self._build_results())
+        splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
+        splitter.setSizes([400, 780])
+        self._main_splitter = splitter
+        self._controls_width = 400
         self.setCentralWidget(splitter)
         self.statusBar().showMessage("캐릭터 정면 이미지를 선택하세요.")
 
@@ -194,7 +238,7 @@ class MainWindow(QMainWindow):
         self.extra_edit.setFixedHeight(72)
         form.addRow("추가 안내", self.extra_edit)
 
-        self.knockout_check = QCheckBox("가장자리에 붙은 단색 배경 지우기")
+        self.knockout_check = QCheckBox("배경 정리 (단색 배경, 남은 얼룩, 흰 테두리)")
         self.knockout_check.setChecked(True)
         form.addRow("", self.knockout_check)
 
@@ -202,6 +246,17 @@ class MainWindow(QMainWindow):
         self.tolerance_spin.setRange(8, 80)
         self.tolerance_spin.setValue(28)
         form.addRow("배경 허용 오차", self.tolerance_spin)
+
+        self.cleanup_combo = QComboBox()
+        for key in CLEANUP_STRENGTHS:
+            self.cleanup_combo.addItem(CLEAN_LABELS[key], key)
+        self.cleanup_combo.setCurrentIndex(max(0, self.cleanup_combo.findData(self._config.cleanup_strength)))
+        self.cleanup_combo.setToolTip(
+            "약하게: 거의 안 보이는 얼룩만 지웁니다.\n"
+            "보통: 얼룩, 떨어진 작은 덩어리, 밝은 테두리 1px을 지웁니다.\n"
+            "강하게: 더 진한 얼룩과 테두리 2px까지 지웁니다. 가장자리가 조금 거칠어질 수 있습니다."
+        )
+        form.addRow("정리 강도", self.cleanup_combo)
         layout.addWidget(form_box)
 
         self.layout_hint = QLabel()
@@ -210,8 +265,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.layout_hint)
 
         cost = QLabel(
-            "서 있는 시트는 1회, 걷기 시트는 방향 수만큼, 행동 시트는 체크한 행동 수만큼 "
-            "이미지 편집 요금이 청구됩니다. 기본값은 1024·medium 입니다."
+            "서 있는 시트는 1회, 걷기·달리기·점프 시트는 각각 방향 수만큼(좌우 대칭이면 8방향 5회, "
+            "4방향 3회), 행동 시트는 체크한 행동 수만큼 이미지 편집 요금이 청구됩니다. "
+            "기본값은 1024·medium 입니다."
         )
         cost.setObjectName("hint")
         cost.setWordWrap(True)
@@ -222,10 +278,55 @@ class MainWindow(QMainWindow):
         self.generate_button.clicked.connect(self._generate)
         layout.addWidget(self.generate_button)
 
+        self.reclean_button = QPushButton("배경 다시 정리 (재생성 없이, 요금 없음)")
+        self.reclean_button.setEnabled(False)
+        self.reclean_button.setToolTip(
+            "저장된 AI 원본 그림에서 배경을 다시 지우고 서 있는 시트, 걷기, 행동 시트를 새로 만듭니다.\n"
+            "정리 강도를 바꿔 가며 여러 번 해도 됩니다."
+        )
+        self.reclean_button.clicked.connect(self._reclean)
+        layout.addWidget(self.reclean_button)
+
+        self.mirror_check = QCheckBox("동쪽 방향은 서쪽을 좌우 대칭으로 만들기 (비용 절약)")
+        self.mirror_check.setChecked(True)
+        self.mirror_check.setToolTip(
+            "걷기·달리기·점프는 동·북동·남동을 서·북서·남서를 뒤집어 만듭니다.\n"
+            "일반공격·필살기는 상하좌우만 만들며, 동쪽만 서쪽을 뒤집습니다.\n"
+            "한쪽에만 있는 무기, 가르마, 글자처럼 좌우가 다른 캐릭터는 끄세요."
+        )
+        layout.addWidget(self.mirror_check)
+
         self.walk_button = QPushButton("걷기 시트 생성")
         self.walk_button.setEnabled(False)
         self.walk_button.clicked.connect(self._generate_walk)
         layout.addWidget(self.walk_button)
+
+        motion_row = QHBoxLayout()
+        self.motion_checks: dict[str, QCheckBox] = {}
+        for kind in EXTRA_MOTIONS:
+            box = QCheckBox(MOTIONS[kind].label)
+            box.setChecked(kind in ("run", "jump"))
+            self.motion_checks[kind] = box
+            motion_row.addWidget(box)
+        self.motion_button = QPushButton("추가 동작 시트 생성")
+        self.motion_button.setEnabled(False)
+        self.motion_button.clicked.connect(self._generate_motions)
+        motion_row.addWidget(self.motion_button, 1)
+        layout.addLayout(motion_row)
+
+        self.motion_notes: dict[str, QLineEdit] = {}
+        for kind in ATTACK_NOTE_KINDS:
+            note_row = QHBoxLayout()
+            note_row.addWidget(QLabel(f"{MOTIONS[kind].label} 설명"))
+            edit = QLineEdit()
+            edit.setPlaceholderText(
+                "짧게 적어 주세요. 예: 주먹으로 짧게 찌르기"
+                if kind == "attack"
+                else "예: 검기 파동을 앞으로 발사"
+            )
+            self.motion_notes[kind] = edit
+            note_row.addWidget(edit, 1)
+            layout.addLayout(note_row)
 
         self.cancel_walk_button = QPushButton("생성 멈추기")
         self.cancel_walk_button.setEnabled(False)
@@ -233,17 +334,24 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.cancel_walk_button)
 
         redo_row = QHBoxLayout()
+        self.redo_motion_combo = QComboBox()
+        for spec in MOTIONS.values():
+            self.redo_motion_combo.addItem(spec.label, spec.kind)
+        self.redo_motion_combo.currentIndexChanged.connect(self._on_redo_motion_changed)
         self.redo_combo = QComboBox()
         self.redo_button = QPushButton("이 방향만 다시")
         self.redo_button.setEnabled(False)
         self.redo_button.clicked.connect(self._redo_direction)
+        redo_row.addWidget(self.redo_motion_combo)
         redo_row.addWidget(self.redo_combo, 1)
         redo_row.addWidget(self.redo_button)
         layout.addLayout(redo_row)
 
         walk_hint = QLabel(
-            "걷기는 정면 4칸을 먼저 만들고, 나머지 방향은 그 발 타이밍에 맞춥니다. "
-            "실패한 방향만 다시 만들 수 있습니다."
+            "걷기는 정면 4칸, 달리기·일반공격·필살기는 정면 6칸(3×2)을 먼저 만들고, 나머지 방향은 그 타이밍을 맞춥니다. "
+            "일반공격·필살기는 상·하·좌·우 4방향만 만들며, 설명란을 채운 뒤 체크해서 만듭니다. "
+            "실패한 방향만 다시 만들 수 있습니다. 좌우 대칭이 켜져 있으면 동쪽 방향을 다시 만들 때 "
+            "짝이 되는 서쪽 방향을 다시 그리고 동쪽은 뒤집어 갱신합니다."
         )
         walk_hint.setObjectName("hint")
         walk_hint.setWordWrap(True)
@@ -275,7 +383,13 @@ class MainWindow(QMainWindow):
 
     def _build_results(self) -> QWidget:
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_sheet_page(), "시트")
+        self.sheet_page = self._build_sheet_page()
+        self.tabs.addTab(self.sheet_page, "시트")
+        self.npc_panel = NpcPanel()
+        self.npc_panel.base_requested.connect(self._generate_npc_base)
+        self.npc_panel.generate_requested.connect(self._generate_npc_idle)
+        self.npc_panel.walk_requested.connect(self._generate_npc_walk)
+        self.tabs.addTab(self.npc_panel, "NPC")
         self.tileset_panel = TilesetPanel()
         self.tileset_panel.generate_requested.connect(self._generate_tileset)
         self.tileset_panel.recent_button.clicked.connect(self._load_recent_tileset)
@@ -288,6 +402,8 @@ class MainWindow(QMainWindow):
         self.map_editor.test_requested.connect(self._test_map)
         self.map_editor.saved.connect(self._on_map_saved)
         self.tabs.addTab(self.map_editor, "맵")
+        self.world_panel = WorldPanel()
+        self.tabs.addTab(self.world_panel, "월드맵")
         self.field_page = self._build_field_page()
         self.tabs.addTab(self.field_page, "필드")
         self.tabs.currentChanged.connect(self._on_tab)
@@ -299,9 +415,9 @@ class MainWindow(QMainWindow):
 
         self.sheet_label = QLabel("결과가 여기 표시됩니다")
         self.sheet_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sheet_label.setMinimumHeight(320)
+        self.sheet_label.setMinimumHeight(200)
         self.sheet_label.setObjectName("frame")
-        layout.addWidget(self.sheet_label, 1)
+        layout.addWidget(self.sheet_label, 3)
 
         self.frame_host = QWidget()
         self.frame_grid = QGridLayout(self.frame_host)
@@ -309,8 +425,8 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.frame_host)
-        scroll.setMinimumHeight(180)
-        layout.addWidget(scroll)
+        scroll.setMinimumHeight(140)
+        layout.addWidget(scroll, 2)
 
         actions = QHBoxLayout()
         self.open_button = QPushButton("폴더 열기")
@@ -326,7 +442,8 @@ class MainWindow(QMainWindow):
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setFixedHeight(120)
+        self.log.setMinimumHeight(80)
+        self.log.setMaximumHeight(140)
         self.log.setPlaceholderText("진행 상황이 여기 표시됩니다.")
         layout.addWidget(self.log)
         return panel
@@ -335,7 +452,14 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         self.field_view = FieldView()
-        layout.addWidget(self.field_view, 1)
+        self.field_view.setMinimumHeight(220)
+        layout.addWidget(self.field_view, 3)
+
+        controls = QWidget()
+        controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(0, 0, 8, 0)
+        controls_layout.setSpacing(8)
+
         speed_row = QHBoxLayout()
         speed_row.addWidget(QLabel("이동 속도"))
         self.speed_slider = QSlider(Qt.Orientation.Horizontal)
@@ -343,7 +467,7 @@ class MainWindow(QMainWindow):
         self.speed_slider.setValue(110)
         self.speed_slider.valueChanged.connect(self.field_view.set_speed)
         speed_row.addWidget(self.speed_slider, 1)
-        layout.addLayout(speed_row)
+        controls_layout.addLayout(speed_row)
 
         save_row = QHBoxLayout()
         self.character_name = QLineEdit()
@@ -353,15 +477,21 @@ class MainWindow(QMainWindow):
         self.save_character_button.clicked.connect(self._save_character)
         save_row.addWidget(self.character_name, 1)
         save_row.addWidget(self.save_character_button)
-        layout.addLayout(save_row)
+        controls_layout.addLayout(save_row)
 
         load_row = QHBoxLayout()
         self.character_combo = QComboBox()
         self.load_character_button = QPushButton("필드에 불러오기")
         self.load_character_button.clicked.connect(self._load_character)
+        self.edit_character_button = QPushButton("시트로 불러오기")
+        self.edit_character_button.setToolTip(
+            "저장된 캐릭터를 시트 탭 편집 상태로 엽니다. 걷기·동작·행동을 이어서 만들거나 다시 그릴 수 있습니다."
+        )
+        self.edit_character_button.clicked.connect(self._edit_character_on_sheet)
         load_row.addWidget(self.character_combo, 1)
         load_row.addWidget(self.load_character_button)
-        layout.addLayout(load_row)
+        load_row.addWidget(self.edit_character_button)
+        controls_layout.addLayout(load_row)
 
         map_row = QHBoxLayout()
         self.map_combo = QComboBox()
@@ -372,7 +502,7 @@ class MainWindow(QMainWindow):
         map_row.addWidget(self.map_combo, 1)
         map_row.addWidget(self.load_map_button)
         map_row.addWidget(self.clear_map_button)
-        layout.addLayout(map_row)
+        controls_layout.addLayout(map_row)
 
         emote_row = QHBoxLayout()
         self.emote_buttons: dict[str, QPushButton] = {}
@@ -382,20 +512,58 @@ class MainWindow(QMainWindow):
             button.clicked.connect(lambda _checked=False, action_id=spec.action_id: self._play_action(action_id))
             self.emote_buttons[spec.action_id] = button
             emote_row.addWidget(button)
-        layout.addLayout(emote_row)
+        controls_layout.addLayout(emote_row)
 
         hint = QLabel(
-            "WASD로 걷고, 1~4 또는 위 버튼으로 정면 행동을 재생합니다. "
-            "맵을 불러오면 막힌 칸은 지나가지 못합니다."
+            "방향키 또는 W/D로 걷고, 같은 방향키를 빠르게 두 번 누르면 달립니다. 스페이스로 점프합니다. "
+            "A는 일반공격, S는 필살기(상하좌우 시트; 대각선은 가까운 상·하로 재생). "
+            "1~4 또는 위 버튼으로 정면 행동을 재생합니다. "
+            "맵을 불러오면 막힌 칸은 점프해도 지나가지 못합니다."
         )
         hint.setObjectName("hint")
         hint.setWordWrap(True)
-        layout.addWidget(hint)
+        controls_layout.addWidget(hint)
+
+        controls_scroll = QScrollArea()
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        controls_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        controls_scroll.setWidget(controls)
+        controls_scroll.setMinimumHeight(150)
+        layout.addWidget(controls_scroll, 2)
         return page
 
     def _on_tab(self, index: int) -> None:
-        if self.tabs.widget(index) is self.field_page:
+        page = self.tabs.widget(index)
+        # NPC·타일셋·구조물·맵은 각자 설정 UI가 있으므로 왼쪽 시트 생성 메뉴는 숨깁니다.
+        want_controls = page not in (
+            self.npc_panel,
+            self.tileset_panel,
+            self.structure_panel,
+            self.map_editor,
+            self.world_panel,
+        )
+        if want_controls:
+            if self.controls_scroll.isHidden():
+                self.controls_scroll.show()
+                self._restore_controls_pane()
+            self.controls_scroll.verticalScrollBar().setValue(0)
+        elif not self.controls_scroll.isHidden():
+            width = self.controls_scroll.width()
+            if width <= 1:
+                width = next((size for size in self._main_splitter.sizes() if size > 1), 0)
+            self._controls_width = max(width, 340)
+            self.controls_scroll.hide()
+        if page is self.field_page:
             self.field_view.setFocus()
+
+    def _restore_controls_pane(self) -> None:
+        """Bring the left controls back after tab switches that hid them (avoid 0-width collapse)."""
+        total = sum(self._main_splitter.sizes()) or max(self.width(), 1000)
+        left = max(340, int(self._controls_width))
+        right = max(420, total - left)
+        self._main_splitter.setSizes([left, right])
+        self.controls_scroll.setMinimumWidth(340)
 
     def _sync_layout_hint(self) -> None:
         count = self.direction_combo.currentData()
@@ -474,13 +642,43 @@ class MainWindow(QMainWindow):
         self._config.image_model = self.model_combo.currentText()
         self._config.image_size = self.size_combo.currentText()
         self._config.image_quality = self.quality_combo.currentText()
+        self._config.cleanup_strength = str(self.cleanup_combo.currentData())
         self._config.save()
+
+    def _reclean(self) -> None:
+        if self._result is None:
+            return
+        self._apply_options()
+        self._set_busy("cleanup")
+        self._cleanup_worker = CleanupWorker(
+            self._result.output_dir,
+            self.knockout_check.isChecked(),
+            self.tolerance_spin.value(),
+            str(self.cleanup_combo.currentData()),
+        )
+        self._cleanup_worker.logged.connect(self._append_log)
+        self._cleanup_worker.succeeded.connect(self._on_reclean_success)
+        self._cleanup_worker.failed.connect(self._on_failure)
+        self._cleanup_worker.finished.connect(lambda: self._set_busy(None))
+        self._cleanup_worker.start()
+
+    def _on_reclean_success(self, done: object) -> None:
+        if self._result is None:
+            return
+        try:
+            loaded = load_recent_sheet(self._result.output_dir)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            QMessageBox.warning(self, "배경 다시 정리", str(exc))
+            return
+        self._apply_loaded(loaded)
+        self.statusBar().showMessage(f"배경을 다시 정리했습니다: {', '.join(done)}")
 
     def _on_success(self, result: object) -> None:
         if not isinstance(result, GenerationResult):
             return
         self._result = result
         self._walk = None
+        self._motions = {}
         self._actions = None
         self._show_pixmap(self.sheet_label, result.sheet_path, 640)
         self._show_frames(result)
@@ -494,33 +692,80 @@ class MainWindow(QMainWindow):
         self._append_log("시트와 개별 프레임을 만들었습니다. 걷기 시트나 행동 시트를 이어서 만들 수 있습니다.")
 
     def _generate_walk(self) -> None:
+        self._confirm_motions(("walk",))
+
+    def _generate_motions(self) -> None:
+        kinds = tuple(kind for kind, box in self.motion_checks.items() if box.isChecked())
+        if not kinds:
+            QMessageBox.information(self, "추가 동작", "만들 동작을 체크하세요.")
+            return
+        self._confirm_motions(kinds)
+
+    def _motion_extras(self, kinds: tuple[str, ...]) -> dict[str, str]:
+        notes = {
+            kind: self.motion_notes[kind].text().strip()
+            for kind in kinds
+            if kind in self.motion_notes and self.motion_notes[kind].text().strip()
+        }
+        shared = self.extra_edit.toPlainText().strip()
+        extras: dict[str, str] = {}
+        for kind in kinds:
+            parts = [part for part in (notes.get(kind, ""), shared) if part]
+            extras[kind] = "\n".join(parts)
+        return extras
+
+    def _confirm_motions(self, kinds: tuple[str, ...]) -> None:
         if self._result is None:
             return
         count = self._result.count
-        answer = QMessageBox.question(
-            self,
-            "걷기 시트",
-            f"방향 {count}개를 순서대로 생성합니다.\n"
-            "정면 걸음을 먼저 만들고, 나머지는 그 발 타이밍을 맞춥니다.\n"
-            f"이미지 편집이 최대 {count}회 청구됩니다. 계속할까요?",
-        )
+        mirror = self.mirror_check.isChecked()
+        edits = sum(len(generated_codes(count, mirror, kind=kind)) for kind in kinds)
+        names = ", ".join(MOTIONS[kind].label for kind in kinds)
+        combat = [kind for kind in kinds if MOTIONS[kind].cardinal_only]
+        move = [kind for kind in kinds if not MOTIONS[kind].cardinal_only]
+        lines = [f"{names} 시트를 만듭니다."]
+        if move:
+            move_dirs = count
+            move_edits = len(generated_codes(count, mirror, kind=move[0]))
+            lines.append(f"{', '.join(MOTIONS[k].label for k in move)}: 방향 {move_dirs}개.")
+            if mirror and move_edits < move_dirs:
+                lines.append(f"좌우 대칭으로 동쪽 {move_dirs - move_edits}개는 뒤집습니다.")
+        if combat:
+            lines.append(
+                f"{', '.join(MOTIONS[k].label for k in combat)}: 상·하·좌·우 4방향만 만듭니다."
+            )
+            if mirror:
+                lines.append("공격류는 동쪽만 서쪽을 뒤집습니다.")
+        lines.append("동작마다 정면을 먼저 만들고, 나머지는 그 타이밍을 맞춥니다.")
+        lines.append(f"이미지 편집이 최대 {edits}회 청구됩니다. 계속할까요?")
+        answer = QMessageBox.question(self, f"{names} 시트", "\n".join(lines))
         if answer == QMessageBox.StandardButton.Yes:
-            self._start_walk(None)
+            self._start_walk(None, kinds)
 
     def _redo_direction(self) -> None:
         code = self.redo_combo.currentData()
+        kind = str(self.redo_motion_combo.currentData() or "walk")
         if self._result is None or not code:
             return
+        motion = MOTIONS[kind].label
+        source = MIRROR_SOURCES.get(str(code))
+        if self.mirror_check.isChecked() and source:
+            label = self.redo_combo.itemText(self.redo_combo.findData(source))
+            message = (
+                f"좌우 대칭이 켜져 있어 {label} {motion}를 다시 그리고,\n"
+                f"{self.redo_combo.currentText()} 방향은 그것을 뒤집어 갱신합니다.\n"
+            )
+        else:
+            message = f"{self.redo_combo.currentText()} {motion}만 다시 생성합니다.\n"
         answer = QMessageBox.question(
             self,
-            "걷기 시트",
-            f"{self.redo_combo.currentText()} 방향만 다시 생성합니다.\n"
-            "이미지 편집 1회가 청구됩니다. 계속할까요?",
+            f"{motion} 시트",
+            f"{message}이미지 편집 1회가 청구됩니다. 계속할까요?",
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self._start_walk({str(code)})
+            self._start_walk({str(code)}, (kind,))
 
-    def _start_walk(self, only: set[str] | None) -> None:
+    def _start_walk(self, only: set[str] | None, kinds: tuple[str, ...] = ("walk",)) -> None:
         if self._result is None:
             return
         self._apply_options()
@@ -530,7 +775,7 @@ class MainWindow(QMainWindow):
                 return
         self._apply_options()
         self._set_busy("walk")
-        self._append_log("걷기 시트 생성을 시작합니다.")
+        self._append_log(f"{', '.join(MOTIONS[kind].label for kind in kinds)} 시트 생성을 시작합니다.")
         self._walk_worker = WalkWorker(
             self._config,
             list(self._result.frames),
@@ -541,6 +786,9 @@ class MainWindow(QMainWindow):
             self.knockout_check.isChecked(),
             self.tolerance_spin.value(),
             only,
+            self.mirror_check.isChecked(),
+            kinds,
+            self._motion_extras(kinds),
         )
         self._walk_worker.logged.connect(self._append_log)
         self._walk_worker.succeeded.connect(self._on_walk_success)
@@ -551,41 +799,54 @@ class MainWindow(QMainWindow):
     def _cancel_walk(self) -> None:
         if self._walk_worker and self._walk_worker.isRunning():
             self._walk_worker.cancel()
-            self._append_log("현재 방향이 끝나면 걷기 생성을 멈춥니다.")
+            self._append_log("현재 방향이 끝나면 생성을 멈춥니다.")
         if self._action_worker and self._action_worker.isRunning():
             self._action_worker.cancel()
             self._append_log("현재 행동이 끝나면 생성을 멈춥니다.")
 
-    def _on_walk_success(self, result: object) -> None:
-        if not isinstance(result, WalkResult) or self._result is None:
+    def _on_walk_success(self, results: object) -> None:
+        if not isinstance(results, dict) or self._result is None or not results:
             return
-        self._walk = result
         self._fill_directions(self._result.count)
-        failed = {code: message for code, message in result.errors.items() if code != "cancelled"}
-        for code in failed:
-            index = self.redo_combo.findData(code)
-            if index >= 0:
-                self.redo_combo.setCurrentIndex(index)
-                break
-        if result.sheet_path:
-            self._show_pixmap(self.sheet_label, result.sheet_path, 640)
-            self._show_walk_frames(result)
+        failed: list[str] = []
+        cancelled = False
+        shown: WalkResult | None = None
+        for kind, result in results.items():
+            if kind == "walk":
+                self._walk = result
+            else:
+                self._motions[kind] = result
+            label = MOTIONS[kind].label
+            for code, message in result.errors.items():
+                if code == "cancelled":
+                    cancelled = True
+                    continue
+                failed.append(f"{label} {code}: {message}")
+                if self.redo_combo.findData(code) >= 0:
+                    self.redo_motion_combo.setCurrentIndex(self.redo_motion_combo.findData(kind))
+                    self.redo_combo.setCurrentIndex(self.redo_combo.findData(code))
+            if result.sheet_path:
+                shown = result
+        if shown is not None and shown.sheet_path:
+            self._show_pixmap(self.sheet_label, shown.sheet_path, 640)
+            self._show_walk_frames(shown)
             for button in (self.open_button, self.save_sheet_button, self.save_zip_button):
                 button.setEnabled(True)
         self._refresh_field()
-        if result.frames:
+        if any(result.frames for result in results.values()):
             self.tabs.setCurrentWidget(self.field_page)
+        names = ", ".join(MOTIONS[kind].label for kind in results)
         if failed:
-            lines = "\n".join(f"{code}: {message}" for code, message in failed.items())
             QMessageBox.warning(
                 self,
-                "걷기 생성",
-                "일부 방향을 만들지 못했습니다. 그 방향은 필드에서 서 있는 그림으로 표시됩니다.\n\n" + lines,
+                f"{names} 생성",
+                "일부 방향을 만들지 못했습니다. 그 방향은 필드에서 걷기나 서 있는 그림으로 표시됩니다.\n\n"
+                + "\n".join(failed),
             )
-        elif "cancelled" in result.errors:
-            self._append_log(result.errors["cancelled"])
+        elif cancelled:
+            self._append_log("남은 방향은 만들지 않고 멈췄습니다.")
         else:
-            self._append_log("걷기 시트를 필드에 올렸습니다.")
+            self._append_log(f"{names} 시트를 필드에 올렸습니다.")
 
     def _selected_actions(self) -> list:
         return [spec for spec in ACTIONS if self.action_checks[spec.action_id].isChecked()]
@@ -667,6 +928,7 @@ class MainWindow(QMainWindow):
     def _apply_loaded(self, loaded) -> None:
         self._result = loaded.result
         self._walk = loaded.walk
+        self._motions = dict(loaded.motions)
         self._actions = ActionResult(
             output_dir=loaded.result.output_dir,
             clips=loaded.actions,
@@ -691,6 +953,7 @@ class MainWindow(QMainWindow):
         parts = [f"{loaded.result.count}방향"]
         if loaded.walk is not None:
             parts.append("걷기")
+        parts.extend(MOTIONS[kind].label for kind in loaded.motions)
         if loaded.actions:
             parts.append(f"행동 {len(loaded.actions)}개")
         self._append_log(f"최근 작업을 불러왔습니다: {loaded.result.output_dir.name} ({', '.join(parts)})")
@@ -720,22 +983,35 @@ class MainWindow(QMainWindow):
         has_sheet = self._result is not None
         self.generate_button.setEnabled(not busy)
         self.walk_button.setEnabled(has_sheet and not busy)
+        self.motion_button.setEnabled(has_sheet and not busy)
+        self.reclean_button.setEnabled(has_sheet and not busy)
         self.redo_button.setEnabled(has_sheet and not busy)
         self.action_button.setEnabled(has_sheet and not busy)
         for box in self.action_checks.values():
             box.setEnabled(not busy)
         self.save_character_button.setEnabled(has_sheet and not busy)
+        has_saved = bool(self.character_combo.currentData())
+        self.load_character_button.setEnabled(has_saved and not busy)
+        self.edit_character_button.setEnabled(has_saved and not busy)
         self.cancel_walk_button.setEnabled(kind in {"walk", "action"})
 
     def _fill_directions(self, count: int) -> None:
         current = self.redo_combo.currentData()
+        kind = str(self.redo_motion_combo.currentData() or "walk")
         self.redo_combo.clear()
+        allowed = set(CARDINAL_CODES) if MOTIONS[kind].cardinal_only else None
         for direction in walk_order(count):
+            if allowed is not None and direction.code not in allowed:
+                continue
             self.redo_combo.addItem(f"{direction.label} ({direction.code})", direction.code)
         if current is not None:
             index = self.redo_combo.findData(current)
             if index >= 0:
                 self.redo_combo.setCurrentIndex(index)
+
+    def _on_redo_motion_changed(self) -> None:
+        if self._result is not None:
+            self._fill_directions(self._result.count)
 
     def _current_clips(
         self,
@@ -747,12 +1023,12 @@ class MainWindow(QMainWindow):
         for frame in self._result.frames:
             idle[frame.code] = _load_rgba(frame.path)
             labels[frame.code] = frame.label
-        walk: dict[str, list[Image.Image]] = {}
-        if self._walk is not None:
-            ordered = sorted(self._walk.frames, key=lambda item: (item.code, item.phase))
-            for frame in ordered:
-                walk.setdefault(frame.code, []).append(_load_rgba(frame.path))
+        walk = _motion_images(self._walk)
         return idle, walk, labels
+
+    def _motion_clips(self) -> dict[str, dict[str, list[Image.Image]]]:
+        clips = {kind: _motion_images(result) for kind, result in self._motions.items()}
+        return {kind: frames for kind, frames in clips.items() if frames}
 
     def _refresh_field(self) -> None:
         clips = self._current_clips()
@@ -766,6 +1042,7 @@ class MainWindow(QMainWindow):
             self._result.count,
             self._action_images(),
             self._action_label_map(),
+            self._motion_clips(),
         )
         self._sync_emote_buttons()
 
@@ -822,7 +1099,7 @@ class MainWindow(QMainWindow):
             answer = QMessageBox.question(
                 self,
                 "캐릭터 저장",
-                f"'{name}' 캐릭터를 덮어쓸까요?\n서 있는 그림과 걷기 그림의 키를 맞춰 저장합니다.",
+                f"'{name}' 캐릭터를 덮어쓸까요?\n서 있는 그림과 생성된 모든 동작·행동 프레임과 시트를 맞춰 저장합니다.",
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
@@ -835,6 +1112,7 @@ class MainWindow(QMainWindow):
                 count=self._result.count,
                 camera=self._result.camera,
                 actions=self._action_images(),
+                motions=self._motion_clips(),
             )
         except ValueError as exc:
             QMessageBox.warning(self, "캐릭터 저장", str(exc))
@@ -865,11 +1143,28 @@ class MainWindow(QMainWindow):
             character.count,
             character.actions,
             action_labels,
+            character.motions,
         )
         self._sync_emote_buttons()
         self.tabs.setCurrentWidget(self.field_page)
         self._append_log(f"필드에 '{character.name}' 을 불러왔습니다.")
         self.statusBar().showMessage(f"필드: {character.name}")
+
+    def _edit_character_on_sheet(self) -> None:
+        name = str(self.character_combo.currentData() or "")
+        if not name:
+            return
+        try:
+            folder = stage_character_for_edit(name, self._config.resolved_output_dir())
+            loaded = load_recent_sheet(folder)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            QMessageBox.warning(self, "시트로 불러오기", str(exc))
+            return
+        self.character_name.setText(name)
+        self._apply_loaded(loaded)
+        self.tabs.setCurrentWidget(self.sheet_page)
+        self._append_log(f"'{name}' 을 시트 편집용으로 불러왔습니다: {folder.name}")
+        self.statusBar().showMessage(f"시트 편집: {name}")
 
     def _reload_character_list(self, select: str | None = None) -> None:
         self.character_combo.clear()
@@ -877,8 +1172,10 @@ class MainWindow(QMainWindow):
         if not names:
             self.character_combo.addItem("저장된 캐릭터 없음", "")
             self.load_character_button.setEnabled(False)
+            self.edit_character_button.setEnabled(False)
             return
         self.load_character_button.setEnabled(True)
+        self.edit_character_button.setEnabled(True)
         for listed in names:
             self.character_combo.addItem(listed, listed)
         if select:
@@ -976,10 +1273,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "ZIP 저장", str(exc))
             return
         action_count = sum(1 for name in names if name.startswith("actions/"))
-        walk_count = sum(1 for name in names if name.startswith("walk/"))
         parts = ["방향 시트"]
-        if walk_count:
-            parts.append("걷기")
+        parts.extend(
+            spec.label for spec in MOTIONS.values() if any(name.startswith(f"{spec.kind}/") for name in names)
+        )
         if action_count:
             parts.append("행동")
         self._append_log(f"ZIP 저장: {dest} ({', '.join(parts)})")
@@ -993,13 +1290,31 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
-            on_field = self.tabs.currentWidget() is self.field_page
+            typing = isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QAbstractSpinBox))
+            on_field = self.tabs.currentWidget() is self.field_page and not typing
             key = event.key()
             if on_field and key in ACTION_KEYS:
                 if event.isAutoRepeat():
                     return True
                 if event.type() == QEvent.Type.KeyPress:
                     self.field_view.toggle_action(ACTION_KEYS[key])
+                return True
+            if on_field and key == Qt.Key.Key_E:
+                if event.type() == QEvent.Type.KeyPress and not event.isAutoRepeat():
+                    self.field_view.interact()
+                return True
+            if on_field and key == Qt.Key.Key_Space:
+                if event.type() == QEvent.Type.KeyPress and not event.isAutoRepeat():
+                    if self.field_view.talking():
+                        self.field_view.interact()
+                    else:
+                        self.field_view.jump()
+                return True
+            if on_field and key in ATTACK_KEYS:
+                if event.isAutoRepeat():
+                    return True
+                if event.type() == QEvent.Type.KeyPress:
+                    self.field_view.play_attack(ATTACK_KEYS[key])
                 return True
             if on_field and key in MOVEMENT_KEYS:
                 if event.isAutoRepeat():
@@ -1023,8 +1338,16 @@ class MainWindow(QMainWindow):
             self._action_worker.wait(2000)
         if self._tileset_worker and self._tileset_worker.isRunning():
             self._tileset_worker.wait(2000)
+        if self._cleanup_worker and self._cleanup_worker.isRunning():
+            self._cleanup_worker.wait(5000)
         if self._structure_worker and self._structure_worker.isRunning():
             self._structure_worker.wait(2000)
+        if self._npc_base_worker and self._npc_base_worker.isRunning():
+            self._npc_base_worker.wait(2000)
+        if self._npc_idle_worker and self._npc_idle_worker.isRunning():
+            self._npc_idle_worker.wait(2000)
+        if self._npc_walk_worker and self._npc_walk_worker.isRunning():
+            self._npc_walk_worker.wait(2000)
         super().closeEvent(event)
 
     def _generate_tileset(self) -> None:
@@ -1048,7 +1371,10 @@ class MainWindow(QMainWindow):
             if not self._config.api_key.strip():
                 return
         self._apply_options()
-        reference = self._reference if self.tileset_panel.wants_reference() else None
+        reference = self.tileset_panel.theme_reference_path()
+        if reference is None:
+            settings.theme_reference = ""
+            reference = self._reference if self.tileset_panel.wants_reference() else None
         self.tileset_panel.set_busy(True)
         self.tileset_panel.append_log("바닥 타일셋 생성을 시작합니다.")
         self._tileset_worker = TilesetWorker(self._config, settings, reference)
@@ -1084,6 +1410,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "타일셋", str(exc))
             return
         material = str(data.get("filled_material") or Path(folder).name)
+        self.tileset_panel.apply_manifest(data)
         self.tileset_panel.show_result(atlas, tiles, f"불러옴: {material}")
         self.tileset_panel.append_log(f"최근 타일셋을 열었습니다: {folder}")
 
@@ -1134,6 +1461,146 @@ class MainWindow(QMainWindow):
         self.structure_panel.append_log(message)
         QMessageBox.warning(self, "구조물", message)
 
+    def _generate_npc_base(self) -> None:
+        settings = self.npc_panel.settings()
+        if not settings.subject:
+            QMessageBox.information(self, "NPC", "NPC가 무엇인지 설명을 입력하세요.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "NPC 정면 생성",
+            "정면 전신 이미지를 1장으로 만듭니다.\n이미지 편집 1회가 청구됩니다. 계속할까요?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._apply_options()
+        if not self._config.api_key.strip():
+            self._open_settings()
+            if not self._config.api_key.strip():
+                return
+        self._apply_options()
+        self.npc_panel.set_busy(True)
+        self.npc_panel.append_log("NPC 정면 생성을 시작합니다.")
+        self._npc_base_worker = NpcBaseWorker(self._config, settings)
+        self._npc_base_worker.logged.connect(self.npc_panel.append_log)
+        self._npc_base_worker.succeeded.connect(self._on_npc_base_success)
+        self._npc_base_worker.failed.connect(self._on_npc_failure)
+        self._npc_base_worker.finished.connect(lambda: self.npc_panel.set_busy(False))
+        self._npc_base_worker.start()
+
+    def _generate_npc_idle(self) -> None:
+        base = self.npc_panel.base_image()
+        if base is None:
+            QMessageBox.information(self, "NPC", "먼저 정면 이미지를 만들거나 불러오세요.")
+            return
+        settings = self.npc_panel.settings()
+        if not settings.subject:
+            QMessageBox.information(self, "NPC", "NPC가 무엇인지 설명을 입력하세요.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "NPC 정지 시트",
+            "정면을 기준으로 상하좌우 정지 시트를 만듭니다.\n이미지 편집 1회가 청구됩니다. 계속할까요?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._apply_options()
+        if not self._config.api_key.strip():
+            self._open_settings()
+            if not self._config.api_key.strip():
+                return
+        self._apply_options()
+        self.npc_panel.set_busy(True)
+        self.npc_panel.append_log("NPC 정지 시트 생성을 시작합니다.")
+        self._npc_idle_worker = NpcIdleWorker(self._config, settings, base)
+        self._npc_idle_worker.logged.connect(self.npc_panel.append_log)
+        self._npc_idle_worker.succeeded.connect(self._on_npc_idle_success)
+        self._npc_idle_worker.failed.connect(self._on_npc_failure)
+        self._npc_idle_worker.finished.connect(lambda: self.npc_panel.set_busy(False))
+        self._npc_idle_worker.start()
+
+    def _generate_npc_walk(self) -> None:
+        idle = self.npc_panel.idle_frames()
+        if not idle:
+            QMessageBox.information(self, "NPC", "먼저 정지 시트를 만드세요.")
+            return
+        settings = self.npc_panel.settings()
+        answer = QMessageBox.question(
+            self,
+            "NPC 걷기 시트",
+            "시트 탭과 같은 방식으로 방향별 걷기(2×2)를 만듭니다.\n"
+            "남·서·북은 AI 생성, 동은 서 대칭입니다.\n"
+            "이미지 편집 약 3회가 청구됩니다. 계속할까요?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._apply_options()
+        if not self._config.api_key.strip():
+            self._open_settings()
+            if not self._config.api_key.strip():
+                return
+        self._apply_options()
+        self.npc_panel.set_busy(True)
+        self.npc_panel.append_log("NPC 걷기 시트 생성을 시작합니다.")
+        self._npc_walk_worker = NpcWalkWorker(self._config, settings, idle)
+        self._npc_walk_worker.logged.connect(self.npc_panel.append_log)
+        self._npc_walk_worker.succeeded.connect(self._on_npc_walk_success)
+        self._npc_walk_worker.failed.connect(self._on_npc_failure)
+        self._npc_walk_worker.finished.connect(lambda: self.npc_panel.set_busy(False))
+        self._npc_walk_worker.start()
+
+    def _on_npc_base_success(self, result: object) -> None:
+        if not isinstance(result, NpcBaseResult):
+            return
+        self.npc_panel.set_base(
+            result.base,
+            settings=result.settings,
+            source=f"정면 생성됨: {result.output_dir.name}",
+        )
+        self.npc_panel.reload_recent(self._config.resolved_output_dir(), select=result.output_dir)
+
+    def _on_npc_idle_success(self, result: object) -> None:
+        if not isinstance(result, NpcIdleResult):
+            return
+        sheet = None
+        sheet_path = result.sheet_path
+        if sheet_path is not None and Path(sheet_path).is_file():
+            try:
+                with Image.open(sheet_path) as source:
+                    sheet = source.convert("RGBA")
+                    sheet.load()
+            except OSError:
+                sheet = None
+        self.npc_panel.show_result(
+            result.idle,
+            self.npc_panel.walk_frames() or None,
+            settings=result.settings,
+            source=f"정지 시트 생성됨: {result.output_dir.name}",
+            base=self.npc_panel.base_image(),
+            idle_sheet=sheet,
+        )
+        if not self.npc_panel.name_edit.text().strip():
+            self.npc_panel.name_edit.setText(result.settings.subject[:40])
+        self.npc_panel.reload_recent(self._config.resolved_output_dir(), select=result.output_dir)
+
+    def _on_npc_walk_success(self, result: object) -> None:
+        if not isinstance(result, NpcWalkResult):
+            return
+        idle = result.idle or self.npc_panel.idle_frames()
+        self.npc_panel.show_result(
+            idle,
+            result.walk,
+            settings=result.settings,
+            source=f"걷기 시트 생성됨: {result.output_dir.name}",
+            base=self.npc_panel.base_image(),
+        )
+        self.npc_panel.set_walk_job(result.output_dir)
+        self.npc_panel.reload_recent(self._config.resolved_output_dir(), select=result.output_dir)
+
+    def _on_npc_failure(self, message: str) -> None:
+        self.npc_panel.append_log(message)
+        QMessageBox.warning(self, "NPC", message)
+
     def _load_recent_structure(self) -> None:
         folder = self.structure_panel.selected_recent()
         if not folder:
@@ -1153,9 +1620,17 @@ class MainWindow(QMainWindow):
             block_mode=str(data.get("block_mode") or "base"),
             style=str(data.get("style") or ""),
             blocked=[bool(cell) for cell in data.get("blocked") or []],
-            size_percent=int(data.get("size_percent") or 100),
+            picture_width=float(data.get("target_width") or 1),
+            picture_height=float(data.get("target_height") or 1),
+            fit=str(data.get("fit") or FIT_CONTAIN),
+            camera=str(data.get("camera") or "side"),
         )
-        self.structure_panel.show_result(frames, settings, f"불러옴: {settings.subject}")
+        self.structure_panel.show_result(
+            frames,
+            settings,
+            f"불러옴: {settings.subject}",
+            legacy="target_width" not in data,
+        )
         self.structure_panel.append_log(f"최근 구조물을 열었습니다: {folder}")
 
     def _test_map(self, game_map: object) -> None:
@@ -1168,6 +1643,8 @@ class MainWindow(QMainWindow):
 
     def _on_map_saved(self, name: str) -> None:
         self._reload_map_list(name)
+        if hasattr(self, "world_panel"):
+            self.world_panel.reload_lists()
         self.statusBar().showMessage(f"맵 저장: {name}")
 
     def _reload_map_list(self, select: str | None = None) -> None:
@@ -1212,3 +1689,12 @@ def _load_rgba(path: Path) -> Image.Image:
         image = source.convert("RGBA")
         image.load()
         return image
+
+
+def _motion_images(result: WalkResult | None) -> dict[str, list[Image.Image]]:
+    clips: dict[str, list[Image.Image]] = {}
+    if result is None:
+        return clips
+    for frame in sorted(result.frames, key=lambda item: (item.code, item.phase)):
+        clips.setdefault(frame.code, []).append(_load_rgba(frame.path))
+    return clips

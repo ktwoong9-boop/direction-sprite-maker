@@ -14,7 +14,9 @@ from PIL import Image
 from direction_sprite.config import AppConfig
 from direction_sprite.layout import camera_label, camera_prompt, cell_instruction, directions_for, grid_shape
 from direction_sprite.openai_client import edit_character_sheet
-from direction_sprite.sheet import prepare_reference, remove_edge_background, slice_sheet
+from direction_sprite.sheet import CLEAN_LABELS, clean_sprite_sheet, prepare_reference, slice_sheet
+
+MOTION_FOLDERS = ("walk", "run", "jump", "attack", "special")
 
 
 @dataclass
@@ -42,6 +44,10 @@ def build_prompt(count: int, camera: str, extra: str) -> str:
         "Edit the attached character reference into one game-ready turnaround sprite sheet.",
         "The reference image is the only character. Keep the same identity, face, hair, "
         "outfit, colors, proportions, accessories, and art style.",
+        "Lock the reference's body proportions in every cell: the same head-to-body ratio, "
+        "the same torso length, the same leg length, and the same limb thickness. "
+        "Do not enlarge the head, shorten the legs, or turn the figure more chibi. "
+        "If a view must shrink to fit a cell, scale the whole body uniformly.",
         "Do not redesign, age, or re-costume the character. Asymmetric details stay on "
         "the character's own left and right as the body turns. Do not mirror the design.",
         camera_prompt(camera),
@@ -99,38 +105,32 @@ def generate_sheet(
         size=config.image_size,
         quality=config.image_quality,
     )
-    sheet = Image.open(BytesIO(raw)).convert("RGBA")
     output_dir = _make_output_dir(config)
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "reference.png").write_bytes(image_bytes)
     (output_dir / "sheet_raw.png").write_bytes(raw)
     (output_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
 
-    cleaned = False
+    strength = config.cleanup_strength
     if remove_background:
-        log("가장자리에 붙은 단색 배경을 지우는 중...")
-        sheet, cleaned = remove_edge_background(sheet, tolerance)
-        if not cleaned:
-            log("단색 배경이 없어 배경 제거를 건너뛰었습니다.")
-    sheet_path = output_dir / "sheet.png"
-    sheet.save(sheet_path, format="PNG")
-
-    frames_dir = output_dir / "frames"
-    frames_dir.mkdir(exist_ok=True)
-    frames: list[FrameFile] = []
-    for index, (direction, frame) in enumerate(slice_sheet(sheet, count), start=1):
-        filename = f"frame_{index:02d}_{direction.code}.png"
-        path = frames_dir / filename
-        frame.save(path, format="PNG")
-        frames.append(FrameFile(index, direction.code, direction.label, path))
-        log(f"프레임 {index}: {direction.label} ({direction.code})")
+        log(f"배경, 남은 얼룩, 흰 테두리를 정리하는 중... (강도: {CLEAN_LABELS.get(strength, strength)})")
+    sheet_path, frames, zip_path = _write_sheet(
+        output_dir,
+        Image.open(BytesIO(raw)),
+        count,
+        remove_background=remove_background,
+        tolerance=tolerance,
+        strength=strength,
+        log=log,
+    )
 
     manifest = {
         "directions": count,
         "camera": camera,
         "camera_label": camera_label(camera),
         "grid": f"{grid_shape(count)[0]}x{grid_shape(count)[1]}",
-        "background_removed": cleaned,
+        "background_removed": remove_background,
+        "cleanup": strength,
         "model": config.image_model,
         "size": config.image_size,
         "quality": config.image_quality,
@@ -143,11 +143,79 @@ def generate_sheet(
         json.dumps(manifest, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    zip_path = output_dir / "sprite_sheet.zip"
-    _write_zip(zip_path, sheet_path, frames)
     _refresh_bundle(output_dir, log)
     log(f"저장 완료: {output_dir}")
     return GenerationResult(output_dir, sheet_path, frames, zip_path, prompt, count, camera)
+
+
+def reclean_sheet(
+    output_dir: Path,
+    *,
+    remove_background: bool,
+    tolerance: int,
+    strength: str,
+    log,
+) -> bool:
+    """Clean the saved AI original again and rewrite the standing sheet. No image request."""
+    raw_path = output_dir / "sheet_raw.png"
+    manifest_path = output_dir / "manifest.json"
+    if not raw_path.is_file() or not manifest_path.is_file():
+        log("서 있는 시트의 원본(sheet_raw.png)이 없어 건너뜁니다.")
+        return False
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    count = int(manifest.get("directions") or 8)
+    with Image.open(raw_path) as source:
+        raw = source.convert("RGBA")
+    _sheet_path, frames, _zip_path = _write_sheet(
+        output_dir,
+        raw,
+        count,
+        remove_background=remove_background,
+        tolerance=tolerance,
+        strength=strength,
+        log=log,
+    )
+    manifest["background_removed"] = remove_background
+    manifest["cleanup"] = strength
+    manifest["frames"] = [
+        {"index": frame.index, "code": frame.code, "label": frame.label, "file": frame.path.name}
+        for frame in frames
+    ]
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return True
+
+
+def _write_sheet(
+    output_dir: Path,
+    raw: Image.Image,
+    count: int,
+    *,
+    remove_background: bool,
+    tolerance: int,
+    strength: str,
+    log,
+) -> tuple[Path, list[FrameFile], Path]:
+    sheet = clean_sprite_sheet(
+        raw,
+        remove_background=remove_background,
+        tolerance=tolerance,
+        strength=strength,
+    )
+    sheet_path = output_dir / "sheet.png"
+    sheet.save(sheet_path, format="PNG")
+
+    frames_dir = output_dir / "frames"
+    frames_dir.mkdir(exist_ok=True)
+    frames: list[FrameFile] = []
+    for index, (direction, frame) in enumerate(slice_sheet(sheet, count), start=1):
+        filename = f"frame_{index:02d}_{direction.code}.png"
+        path = frames_dir / filename
+        frame.save(path, format="PNG")
+        frames.append(FrameFile(index, direction.code, direction.label, path))
+        log(f"프레임 {index}: {direction.label} ({direction.code})")
+    zip_path = output_dir / "sprite_sheet.zip"
+    _write_zip(zip_path, sheet_path, frames)
+    return sheet_path, frames, zip_path
 
 
 def _refresh_bundle(output_dir: Path, log) -> None:
@@ -201,9 +269,10 @@ def _export_entries(output_dir: Path) -> list[tuple[Path, str]]:
     add(output_dir / "manifest.json", "manifest.json")
     add(output_dir / "sheet.png", "sheet.png")
     add_pngs(output_dir / "frames", "frames/")
-    add(output_dir / "walk" / "manifest.json", "walk/manifest.json")
-    add(output_dir / "walk" / "walk_sheet.png", "walk/walk_sheet.png")
-    add_pngs(output_dir / "walk" / "frames", "walk/frames/")
+    for kind in MOTION_FOLDERS:
+        add(output_dir / kind / "manifest.json", f"{kind}/manifest.json")
+        add(output_dir / kind / f"{kind}_sheet.png", f"{kind}/{kind}_sheet.png")
+        add_pngs(output_dir / kind / "frames", f"{kind}/frames/")
     add(output_dir / "actions" / "manifest.json", "actions/manifest.json")
     for path in sorted((output_dir / "actions").glob("*_sheet.png")) if (output_dir / "actions").is_dir() else []:
         add(path, f"actions/{path.name}")

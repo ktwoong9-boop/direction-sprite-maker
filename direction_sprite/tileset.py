@@ -8,11 +8,12 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 from direction_sprite.config import AppConfig
 from direction_sprite.openai_client import OpenAIError, edit_character_sheet
-from direction_sprite.sheet import remove_edge_background
+from direction_sprite.sheet import place_rgba, remove_edge_background
 
 TILE_COUNT = 16
 GRID = 4
@@ -39,6 +40,82 @@ MATERIAL_PRESETS = (
 )
 STYLE_PRESETS = ("픽셀 아트", "손으로 그린 그림", "부드러운 게임 일러스트")
 
+TEXTURE_SCALES = (
+    ("small", "잘게 (작은 무늬)"),
+    ("medium", "보통"),
+    ("large", "크게 (큰 무늬)"),
+)
+_SCALE_PROMPT = {
+    "small": "Fine texture detail: individual elements (blades, pebbles, grains, stones) about 1/16 of a cell wide.",
+    "medium": "Medium texture detail: individual elements (blades, pebbles, stones, tufts) about 1/8 of a cell wide.",
+    "large": "Coarse texture detail: individual elements (stones, slabs, clumps) about 1/4 of a cell wide.",
+}
+
+
+@dataclass(frozen=True)
+class TilesetTheme:
+    key: str
+    label: str
+    filled: str
+    empty_mode: str
+    empty: str
+    style: str
+    palette: str
+
+
+# One world look per theme: palette, light, and rendering stay fixed so every tileset matches.
+THEMES = (
+    TilesetTheme(
+        "meadow", "초원 마을", "짧은 풀이 고르게 난 초원", "transparent", "",
+        "부드러운 게임 일러스트",
+        "fresh mid greens with soft yellow-green highlights and a few tiny wildflowers, warm afternoon light",
+    ),
+    TilesetTheme(
+        "forest", "깊은 숲", "이끼와 낙엽이 섞인 숲 바닥", "transparent", "",
+        "손으로 그린 그림",
+        "deep moss greens, dark browns and muted ochre leaves, dim cool light filtered through trees",
+    ),
+    TilesetTheme(
+        "desert", "사막", "고운 사막 모래", "transparent", "",
+        "부드러운 게임 일러스트",
+        "warm sand beige and ochre, faint wind ripples, bright dry midday light, low contrast",
+    ),
+    TilesetTheme(
+        "snow", "설원", "다져진 눈밭", "transparent", "",
+        "부드러운 게임 일러스트",
+        "clean white snow with pale blue-lavender shadows and subtle sparkle, cold overcast light",
+    ),
+    TilesetTheme(
+        "beach", "해변", "모래 해안", "material", "얕은 바닷물",
+        "부드러운 게임 일러스트",
+        "light golden sand and clear turquoise shallow water, bright sunny light",
+    ),
+    TilesetTheme(
+        "dungeon", "던전", "오래된 회색 석판 바닥", "transparent", "",
+        "손으로 그린 그림",
+        "cold blue-gray stone with dark mortar gaps and faint moss, dim torch-lit ambience, desaturated",
+    ),
+    TilesetTheme(
+        "volcano", "화산", "검은 현무암 바닥", "material", "흐르는 용암",
+        "손으로 그린 그림",
+        "charcoal black basalt with dark red-brown tints, glowing orange-yellow lava, hot dramatic light",
+    ),
+    TilesetTheme(
+        "cave", "동굴", "울퉁불퉁한 동굴 바위 바닥", "transparent", "",
+        "손으로 그린 그림",
+        "muted brown-gray rock, damp darker patches, low cool light, desaturated",
+    ),
+    TilesetTheme(
+        "pixel", "레트로 픽셀", "풀밭", "transparent", "",
+        "픽셀 아트",
+        "limited 16-color retro palette, crisp pixels, flat shading with one highlight tone",
+    ),
+)
+
+
+def theme_by_key(key: str) -> TilesetTheme | None:
+    return next((theme for theme in THEMES if theme.key == key), None)
+
 
 @dataclass
 class TilesetSettings:
@@ -52,6 +129,10 @@ class TilesetSettings:
     style: str
     remove_background: bool
     tolerance: int
+    theme: str = ""
+    palette: str = ""
+    texture_scale: str = "medium"
+    theme_reference: str = ""
 
 
 @dataclass
@@ -131,7 +212,7 @@ def render_atlas(
     ]
     atlas = Image.new("RGBA", (cell * GRID, cell * GRID), (0, 0, 0, 0))
     for index, tile in enumerate(tiles):
-        atlas.paste(tile, ((index % GRID) * cell, (index // GRID) * cell), tile)
+        place_rgba(atlas, tile, ((index % GRID) * cell, (index // GRID) * cell))
     return atlas, tiles
 
 
@@ -143,20 +224,38 @@ def build_tileset_prompt(settings: TilesetSettings, *, has_reference: bool) -> s
         "The gray shapes are already correct. Paint inside them and keep their silhouettes.",
         "Use one fixed top-down orthographic game camera. No perspective and no characters.",
         f"Paint the light gray ground as this material: {filled}.",
-        "The same material, scale, and lighting continue across every cell.",
+        "It is ONE continuous seamless material: the texture flows straight across cell borders. "
+        "No frames, borders, vignettes, darker corners, or separate lighting per cell.",
+        "Even, flat lighting from the top-left in every cell; no large gradients or spotlights.",
+        "Spread detail evenly. No single large unique feature (big rock, puddle, path, flower patch) "
+        "that would visibly repeat when the tile is reused.",
+        "The bottom-right cell is completely filled: paint it as the clean master swatch of the ground material.",
+        _SCALE_PROMPT.get(settings.texture_scale, _SCALE_PROMPT["medium"]),
         "No text, numbers, labels, arrows, grid lines, or drop shadows.",
     ]
     if settings.empty_mode == "material":
         empty = settings.empty_material.strip() or "water"
         lines.append(
-            f"Paint the blue-gray region as this second material: {empty}. Keep that region opaque."
+            f"Paint the blue-gray region as this second material: {empty}. Keep that region opaque. "
+            "The top-left cell is entirely this second material: paint it as its clean seamless master swatch."
         )
     else:
         lines.append("Keep every transparent pixel fully transparent. Do not invent a background.")
+    if settings.cliff > 0.02:
+        lines.append("Paint the dark gray rim as the side or edge of the same ground, consistent in every cell.")
+    palette = settings.palette.strip()
+    if palette:
+        lines.append(f"World theme and palette (keep exactly): {palette}.")
     style = settings.style.strip()
     if style:
         lines.append(f"Art style: {style}.")
-    if has_reference:
+    if has_reference and settings.theme_reference:
+        lines.append(
+            "Image 2 is a finished ground tile from the same game world. Match its palette, lighting, "
+            "saturation, texture scale, and rendering style exactly so both tilesets look like one set. "
+            "Do not copy its material unless it is the same material."
+        )
+    elif has_reference:
         lines.append(
             "Image 2 is only a style reference for colors and texture. Do not draw that character."
         )
@@ -204,14 +303,27 @@ def generate_tileset(
     painted = Image.open(BytesIO(raw)).convert("RGBA")
     if settings.remove_background and empty_transparent:
         painted, _changed = remove_edge_background(painted, settings.tolerance)
+    (output_dir / "painted.png").write_bytes(_png_bytes(painted))
     tiles = _slice_tiles(painted, output_dir / "tiles")
-    repaired = repair_tiles(
-        [_load_rgba(path) for path in tiles],
+    sliced = [_load_rgba(path) for path in tiles]
+    repaired = compose_tiles(
+        sliced,
         cliff=settings.cliff,
         roughness=settings.roughness,
         connection=settings.connection,
-        clear_empty=empty_transparent,
+        empty_transparent=empty_transparent,
     )
+    if repaired is None:
+        log("기준 칸(오른쪽 아래)이 비어 있어 기존 보정으로 정리합니다.")
+        repaired = repair_tiles(
+            sliced,
+            cliff=settings.cliff,
+            roughness=settings.roughness,
+            connection=settings.connection,
+            clear_empty=empty_transparent,
+        )
+    else:
+        log("한 장의 기준 재질로 16칸을 다시 합성해 이음새를 맞췄습니다.")
     for path, image in zip(tiles, repaired):
         image.save(path, format="PNG")
     atlas_path = output_dir / "atlas.png"
@@ -292,6 +404,165 @@ def repair_tiles(
     return repaired
 
 
+def compose_tiles(
+    tiles: list[Image.Image],
+    *,
+    cliff: float,
+    roughness: float,
+    connection: float,
+    empty_transparent: bool,
+) -> list[Image.Image] | None:
+    """Rebuild all 16 tiles from one seamless master swatch so neighbors always continue.
+
+    Ground comes from the fully filled cell (15), the second material from the empty
+    cell (0). Edges are anti-aliased from the same corner field that shapes the masks,
+    so a tile edge is identical in both neighbors. None when the swatch is unusable.
+    """
+    if len(tiles) != TILE_COUNT:
+        return None
+    cell = tiles[0].width
+    if cell < 8 or any(tile.size != (cell, cell) for tile in tiles):
+        return None
+    ground_src = _rgba_array(tiles[15])
+    if _opaque_ratio(ground_src) < 0.9:
+        return None
+    ground = seamless_array(_fill_transparent(ground_src))
+    empty: np.ndarray | None = None
+    if not empty_transparent:
+        empty_src = _rgba_array(tiles[0])
+        if _opaque_ratio(empty_src) < 0.9:
+            return None
+        empty = seamless_array(_fill_transparent(empty_src))
+
+    masks = _corner_masks(cell, cliff=cliff, roughness=roughness, connection=connection)
+    rim_color = _rim_color(tiles, masks, ground)
+    luminance = ground.mean(axis=2, keepdims=True)
+    rim_texture = np.clip(rim_color * (luminance / max(1.0, float(luminance.mean()))), 0, 255)
+
+    threshold = 0.62 - 0.24 * _unit(connection)
+    band = max(0.0, cliff) * 0.55
+    output: list[Image.Image] = []
+    for index in range(TILE_COUNT):
+        amount, grad = _amount_field(index, cell, roughness)
+        depth = (amount - threshold) / grad
+        cover = np.clip(depth / 1.25, 0.0, 1.0)
+        if band > 0:
+            ground_weight = np.clip((amount - threshold - band) / grad / 1.25 + 0.5, 0.0, 1.0)
+            rim_pos = np.clip((amount - threshold) / band, 0.0, 1.0)
+            rim = rim_texture * (0.8 + 0.2 * rim_pos)[..., None]
+        else:
+            ground_weight = np.ones_like(amount)
+            rim = ground
+        lip = 1.0 - 0.14 * np.clip(1.0 - depth / 6.0, 0.0, 1.0)
+        color = (ground * ground_weight[..., None] + rim * (1.0 - ground_weight[..., None])) * lip[..., None]
+        if empty is None:
+            alpha = cover * 255.0
+            rgb = color
+        else:
+            rgb = empty * (1.0 - cover[..., None]) + color * cover[..., None]
+            alpha = np.full_like(cover, 255.0)
+        stacked = np.dstack([np.clip(rgb, 0, 255), np.clip(alpha, 0, 255)]).round().astype(np.uint8)
+        output.append(Image.fromarray(stacked, "RGBA"))
+    return output
+
+
+def seamless_array(colors: np.ndarray) -> np.ndarray:
+    """Wrap-tileable texture: blend with a half-shifted copy, one axis at a time.
+
+    The shifted copy is continuous across the borders; its own seam sits in the
+    middle where the original fully covers it, and the original's edges (smears,
+    frames, vignettes) end up where only the shifted copy shows.
+    """
+    result = colors.astype(np.float64)
+    for axis in (1, 0):
+        size = result.shape[axis]
+        coords = np.arange(size, dtype=np.float64)
+        edge = np.minimum(coords, size - 1 - coords) / max(1.0, size * 0.25)
+        weight = np.clip(edge, 0.0, 1.0)
+        weight = weight * weight * (3 - 2 * weight)
+        shape = [1, 1, 1]
+        shape[axis] = size
+        weight = weight.reshape(shape)
+        shifted = np.roll(result, size // 2, axis=axis)
+        result = result * weight + shifted * (1.0 - weight)
+    return result
+
+
+def _rgba_array(image: Image.Image) -> np.ndarray:
+    return np.asarray(image.convert("RGBA"), dtype=np.float64)
+
+
+def _opaque_ratio(rgba: np.ndarray) -> float:
+    return float((rgba[..., 3] > 200).mean())
+
+
+def _fill_transparent(rgba: np.ndarray) -> np.ndarray:
+    rgb = rgba[..., :3].copy()
+    solid = rgba[..., 3] > 200
+    if not solid.all():
+        rgb[~solid] = rgb[solid].mean(axis=0)
+    return rgb
+
+
+def _rim_color(tiles: list[Image.Image], masks: list[list[int]], ground: np.ndarray) -> np.ndarray:
+    """Median painted rim color; a darker ground tone when the model left no rim."""
+    samples: list[np.ndarray] = []
+    for tile, mask in zip(tiles, masks):
+        kinds = np.asarray(mask).reshape(tile.height, tile.width)
+        rgba = _rgba_array(tile)
+        picked = rgba[(kinds == 1) & (rgba[..., 3] > 200)][:, :3]
+        if len(picked):
+            samples.append(picked)
+    fallback = ground.reshape(-1, 3).mean(axis=0) * 0.6
+    if not samples:
+        return fallback
+    color = np.median(np.concatenate(samples), axis=0)
+    if color.sum() < 30:
+        return fallback
+    return color
+
+
+def _amount_field(index: int, cell: int, roughness: float) -> tuple[np.ndarray, np.ndarray]:
+    """Same corner field as render_tile, plus its per-pixel slope for anti-aliasing."""
+    northwest, northeast, southwest, southeast = (float(flag) for flag in corners_of(index))
+    span = max(1, cell - 1)
+    axis = np.arange(cell, dtype=np.float64) / span
+    u, v = np.meshgrid(axis, axis)
+    amount = (
+        northwest * (1 - u) * (1 - v)
+        + northeast * u * (1 - v)
+        + southwest * (1 - u) * v
+        + southeast * u * v
+    )
+    rough = max(0.0, roughness) * 0.35
+    partial = (amount > 0) & (amount < 1)
+    amount = np.where(partial, amount + (_wrap_noise_array(u, v) - 0.5) * rough, amount)
+    du = (1 - v) * (northeast - northwest) + v * (southeast - southwest)
+    dv = (1 - u) * (southwest - northwest) + u * (southeast - northeast)
+    grad = np.sqrt(du * du + dv * dv) / span
+    return amount, np.maximum(grad, 1e-6)
+
+
+def _wrap_noise_array(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    period = 4
+    table = np.array([[_hash(x, y) for x in range(period)] for y in range(period)])
+    x = u * period
+    y = v * period
+    xi = np.floor(x).astype(int)
+    yi = np.floor(y).astype(int)
+    fx = x - xi
+    fy = y - yi
+    x0 = xi % period
+    y0 = yi % period
+    x1 = (x0 + 1) % period
+    y1 = (y0 + 1) % period
+    fx = fx * fx * (3 - 2 * fx)
+    fy = fy * fy * (3 - 2 * fy)
+    top = table[y0, x0] + (table[y0, x1] - table[y0, x0]) * fx
+    bottom = table[y1, x0] + (table[y1, x1] - table[y1, x0]) * fx
+    return top + (bottom - top) * fy
+
+
 _MASK_CACHE: dict[tuple[int, float, float, float], list[list[int]]] = {}
 
 
@@ -356,11 +627,14 @@ def _needs_repair(
     inside = 0
     holes = 0
     fringe = 0
+    cell = int(round(len(masks[0]) ** 0.5)) if masks else 0
     for pixels, mask in zip(sources, masks):
-        for pixel, kind in zip(pixels, mask):
+        # Anti-aliased outlines are soft on purpose; only holes away from the outline count.
+        solid = _interior_mask([2 if kind else 0 for kind in mask], cell, 3)
+        for pixel, kind, deep in zip(pixels, mask, solid):
             if kind:
                 inside += 1
-                if pixel[3] < 200:
+                if deep and pixel[3] < 200:
                     holes += 1
             elif clear_empty and pixel[3] > 16:
                 fringe += 1
@@ -396,8 +670,11 @@ def _canonical_texture(
                 canon[position] = (red, green, blue)
     if not _fill_texture_gaps(canon, cell):
         return None
-    filled = [color if color is not None else (0, 0, 0) for color in canon]
-    return _wrap_blend(filled, cell, max(4, cell // 16))
+    filled = np.array(
+        [color if color is not None else (0, 0, 0) for color in canon], dtype=np.float64
+    ).reshape(cell, cell, 3)
+    seamless = seamless_array(filled).round().clip(0, 255).astype(int)
+    return [tuple(int(value) for value in pixel) for pixel in seamless.reshape(-1, 3)]
 
 
 def _colorful(red: int, green: int, blue: int) -> bool:
@@ -470,43 +747,6 @@ def _fill_texture_gaps(canon: list[tuple[int, int, int] | None], cell: int) -> b
     return True
 
 
-def _wrap_blend(
-    colors: list[tuple[int, int, int]],
-    cell: int,
-    band: int,
-) -> list[tuple[int, int, int]]:
-    """Make the right and bottom edges continue into the opposite side."""
-    band = max(1, min(band, cell // 4))
-    blended = list(colors)
-    for y in range(cell):
-        row = y * cell
-        for offset in range(band):
-            weight = (band - offset) / band
-            right = cell - 1 - offset
-            blended[row + right] = _mix(colors[row + right], colors[row + offset], weight)
-    colors = blended
-    blended = list(colors)
-    for x in range(cell):
-        for offset in range(band):
-            weight = (band - offset) / band
-            bottom = cell - 1 - offset
-            blended[bottom * cell + x] = _mix(colors[bottom * cell + x], colors[offset * cell + x], weight)
-    return blended
-
-
-def _mix(
-    source: tuple[int, int, int],
-    target: tuple[int, int, int],
-    weight: float,
-) -> tuple[int, int, int]:
-    keep = 1.0 - weight
-    return (
-        int(source[0] * keep + target[0] * weight),
-        int(source[1] * keep + target[1] * weight),
-        int(source[2] * keep + target[2] * weight),
-    )
-
-
 def list_tilesets(output_dir: Path, limit: int = 15) -> list[Path]:
     root = output_dir / "tilesets"
     if not root.is_dir():
@@ -543,6 +783,10 @@ def _write_manifest(folder: Path, settings: TilesetSettings, tiles: list[Path]) 
         "connection": settings.connection,
         "atlas_size": settings.atlas_size,
         "style": settings.style,
+        "theme": settings.theme,
+        "palette": settings.palette,
+        "texture_scale": settings.texture_scale,
+        "theme_reference": settings.theme_reference,
         "bits": "NW=1 NE=2 SW=4 SE=8",
         "tiles": [path.name for path in tiles],
     }
@@ -556,7 +800,7 @@ def _stack_atlas(tiles: list[Image.Image]) -> Image.Image:
     cell = tiles[0].width
     atlas = Image.new("RGBA", (cell * GRID, cell * GRID), (0, 0, 0, 0))
     for index, tile in enumerate(tiles):
-        atlas.paste(tile, ((index % GRID) * cell, (index // GRID) * cell), tile)
+        place_rgba(atlas, tile, ((index % GRID) * cell, (index // GRID) * cell))
     return atlas
 
 
