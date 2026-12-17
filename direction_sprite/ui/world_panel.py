@@ -48,32 +48,46 @@ class MapGridPreview(QWidget):
 
     cell_clicked = pyqtSignal(int, int)
 
-    def __init__(self) -> None:
+    def __init__(self, *, empty_hint: str = "맵을 고르세요") -> None:
         super().__init__()
-        self.setMinimumSize(360, 360)
+        self.setMinimumSize(280, 280)
         self.setObjectName("frame")
+        self._empty_hint = empty_hint
         self._pixmap: QPixmap | None = None
         self._game_map: GameMap | None = None
         self._cell = 8
-        self._transfers: set[tuple[int, int]] = set()
+        self._markers: set[tuple[int, int]] = set()
         self._selected: tuple[int, int] | None = None
+        self._marker_color = QColor(255, 180, 40, 130)
+        self._select_color = QColor("#ffe08a")
+
+    def set_colors(self, *, marker: QColor | None = None, select: QColor | None = None) -> None:
+        if marker is not None:
+            self._marker_color = marker
+        if select is not None:
+            self._select_color = select
 
     def set_map(
         self,
         game_map: GameMap | None,
         *,
-        transfers: set[tuple[int, int]] | None = None,
+        markers: set[tuple[int, int]] | None = None,
         selected: tuple[int, int] | None = None,
     ) -> None:
         self._game_map = game_map
-        self._transfers = set(transfers or ())
+        self._markers = set(markers or ())
         self._selected = selected
         if game_map is None:
             self._pixmap = None
             self.update()
             return
-        self._pixmap = render_map_overview(game_map, max_side=max(360, min(self.width(), self.height()) or 480))
+        side = max(280, min(self.width(), self.height()) or 360)
+        self._pixmap = render_map_overview(game_map, max_side=side)
         self._cell = max(4, self._pixmap.width() // max(1, game_map.width))
+        self.update()
+
+    def select_cell(self, cell: tuple[int, int] | None) -> None:
+        self._selected = cell
         self.update()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -94,23 +108,23 @@ class MapGridPreview(QWidget):
         painter.fillRect(self.rect(), QColor("#1b1b1e"))
         if self._pixmap is None:
             painter.setPen(QColor("#aaa"))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "맵을 고르면 여기에 칸이 보입니다")
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._empty_hint)
             painter.end()
             return
         ox = (self.width() - self._pixmap.width()) // 2
         oy = (self.height() - self._pixmap.height()) // 2
         painter.drawPixmap(ox, oy, self._pixmap)
-        for x, y in self._transfers:
+        for x, y in self._markers:
             painter.fillRect(
                 ox + x * self._cell,
                 oy + y * self._cell,
                 self._cell,
                 self._cell,
-                QColor(255, 180, 40, 120),
+                self._marker_color,
             )
         if self._selected is not None:
             x, y = self._selected
-            painter.setPen(QColor("#ffe08a"))
+            painter.setPen(self._select_color)
             painter.drawRect(ox + x * self._cell, oy + y * self._cell, self._cell - 1, self._cell - 1)
         painter.end()
 
@@ -121,8 +135,10 @@ class WorldPanel(QWidget):
         self._world = WorldData(name="")
         self._folder_name = ""
         self._maps: dict[str, GameMap] = {}
-        self._current_map = ""
-        self._selected_cell: tuple[int, int] | None = None
+        self._from_map = ""
+        self._to_map = ""
+        self._from_cell: tuple[int, int] | None = None
+        self._to_cell: tuple[int, int] | None = None
         self._game_window: GameWindow | None = None
         self._build()
         self.reload_lists()
@@ -135,7 +151,7 @@ class WorldPanel(QWidget):
 
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(320)
+        left_scroll.setMinimumWidth(300)
         left_host = QWidget()
         left = QVBoxLayout(left_host)
         left.setContentsMargins(8, 8, 8, 8)
@@ -164,42 +180,49 @@ class WorldPanel(QWidget):
         setup_box = QGroupBox("기본 설정")
         setup = QFormLayout(setup_box)
         self.main_map_combo = QComboBox()
-        self.main_map_combo.setToolTip("테스트 시작 맵입니다. 고르면 가운데 미리보기에 바로 열리고 이동 칸을 찍을 수 있습니다.")
+        self.main_map_combo.setToolTip("테스트 시작 맵입니다. 고르면 왼쪽(출발) 맵으로 열립니다.")
         self.main_map_combo.currentIndexChanged.connect(self._on_main_map_chosen)
         setup.addRow("메인 맵", self.main_map_combo)
         self.hero_combo = QComboBox()
         setup.addRow("주인공", self.hero_combo)
         left.addWidget(setup_box)
 
-        map_box = QGroupBox("맵 · 음악")
-        map_layout = QVBoxLayout(map_box)
-        self.map_list = QListWidget()
-        self.map_list.currentTextChanged.connect(self._on_map_selected)
-        map_layout.addWidget(self.map_list)
-        music_row = QHBoxLayout()
+        music_box = QGroupBox("출발 맵 음악")
+        music_layout = QVBoxLayout(music_box)
         self.music_label = QLabel("음악 없음")
         self.music_label.setWordWrap(True)
-        music_row.addWidget(self.music_label, 1)
+        music_layout.addWidget(self.music_label)
+        music_row = QHBoxLayout()
         self.music_button = QPushButton("음악 지정")
         self.music_button.clicked.connect(self._pick_music)
-        self.music_clear_button = QPushButton("음악 지우기")
+        self.music_clear_button = QPushButton("지우기")
         self.music_clear_button.clicked.connect(self._clear_music)
         music_row.addWidget(self.music_button)
         music_row.addWidget(self.music_clear_button)
-        map_layout.addLayout(music_row)
-        refresh_maps = QPushButton("맵 목록 새로고침")
-        refresh_maps.clicked.connect(self.reload_lists)
-        map_layout.addWidget(refresh_maps)
-        left.addWidget(map_box)
+        music_layout.addLayout(music_row)
+        left.addWidget(music_box)
+
+        dialogue_box = QGroupBox("출발 맵 NPC 대화")
+        dialogue_layout = QVBoxLayout(dialogue_box)
+        self.npc_list = QListWidget()
+        self.npc_list.currentRowChanged.connect(self._on_npc_selected)
+        dialogue_layout.addWidget(self.npc_list)
+        self.dialogue_edit = QPlainTextEdit()
+        self.dialogue_edit.setPlaceholderText("한 줄에 대사 한 줄. 비우면 기본 대사를 씁니다.")
+        self.dialogue_edit.setFixedHeight(90)
+        dialogue_layout.addWidget(self.dialogue_edit)
+        self.save_dialogue_button = QPushButton("대사 저장")
+        self.save_dialogue_button.clicked.connect(self._save_dialogue)
+        dialogue_layout.addWidget(self.save_dialogue_button)
+        left.addWidget(dialogue_box)
 
         self.test_button = QPushButton("게임 테스트")
         self.test_button.setObjectName("primary")
-        self.test_button.setToolTip("별도 창에서 월드를 실행합니다. 칸을 밟으면 맵이 바뀌고, E로 대화합니다.")
         self.test_button.clicked.connect(self._test_game)
         left.addWidget(self.test_button)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setFixedHeight(100)
+        self.log.setFixedHeight(90)
         self.log.setPlaceholderText("월드 진행이 여기 표시됩니다.")
         left.addWidget(self.log)
         left.addStretch(1)
@@ -209,66 +232,67 @@ class WorldPanel(QWidget):
         center = QWidget()
         center_layout = QVBoxLayout(center)
         center_layout.setContentsMargins(8, 8, 8, 8)
-        center_layout.addWidget(QLabel("맵 칸을 클릭해 이동 지점을 고르세요. 주황 칸은 이미 지정된 이동 지점입니다."))
-        self.preview = MapGridPreview()
-        self.preview.cell_clicked.connect(self._on_cell_clicked)
-        center_layout.addWidget(self.preview, 1)
-        splitter.addWidget(center)
+        hint = QLabel(
+            "왼쪽 맵에서 출발 칸을 누르고, 오른쪽 맵에서 도착 칸을 누르세요. "
+            "두 칸이 정해지면 이동이 바로 연결됩니다. 주황=출발 지점, 초록=도착 지점."
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("hint")
+        center_layout.addWidget(hint)
 
-        right_scroll = QScrollArea()
-        right_scroll.setWidgetResizable(True)
-        right_scroll.setMinimumWidth(300)
-        right_host = QWidget()
-        right = QVBoxLayout(right_host)
-        right.setContentsMargins(8, 8, 8, 8)
+        maps_row = QSplitter()
+        from_box = QGroupBox("여기서 (출발)")
+        from_layout = QVBoxLayout(from_box)
+        self.from_map_combo = QComboBox()
+        self.from_map_combo.currentIndexChanged.connect(self._on_from_map_chosen)
+        from_layout.addWidget(self.from_map_combo)
+        self.from_preview = MapGridPreview(empty_hint="출발 맵을 고르세요")
+        self.from_preview.set_colors(marker=QColor(255, 180, 40, 130), select=QColor("#ffe08a"))
+        self.from_preview.cell_clicked.connect(self._on_from_cell)
+        from_layout.addWidget(self.from_preview, 1)
+        self.from_cell_label = QLabel("출발 칸: (없음)")
+        from_layout.addWidget(self.from_cell_label)
+        maps_row.addWidget(from_box)
 
-        transfer_box = QGroupBox("이동 지점")
-        transfer = QFormLayout(transfer_box)
-        self.cell_label = QLabel("칸을 선택하세요")
-        transfer.addRow("출발 칸", self.cell_label)
+        to_box = QGroupBox("여기로 (도착)")
+        to_layout = QVBoxLayout(to_box)
         self.to_map_combo = QComboBox()
-        transfer.addRow("도착 맵", self.to_map_combo)
-        self.to_x_edit = QLineEdit("0")
-        self.to_y_edit = QLineEdit("0")
-        dest_row = QHBoxLayout()
-        dest_row.addWidget(QLabel("X"))
-        dest_row.addWidget(self.to_x_edit)
-        dest_row.addWidget(QLabel("Y"))
-        dest_row.addWidget(self.to_y_edit)
-        transfer.addRow("도착 칸", dest_row)
+        self.to_map_combo.currentIndexChanged.connect(self._on_to_map_chosen)
+        to_layout.addWidget(self.to_map_combo)
+        self.to_preview = MapGridPreview(empty_hint="도착 맵을 고르세요")
+        self.to_preview.set_colors(marker=QColor(80, 200, 120, 130), select=QColor("#8cffb0"))
+        self.to_preview.cell_clicked.connect(self._on_to_cell)
+        to_layout.addWidget(self.to_preview, 1)
+        self.to_cell_label = QLabel("도착 칸: (없음)")
+        to_layout.addWidget(self.to_cell_label)
+        maps_row.addWidget(to_box)
+        maps_row.setStretchFactor(0, 1)
+        maps_row.setStretchFactor(1, 1)
+        center_layout.addWidget(maps_row, 1)
+
+        link_row = QHBoxLayout()
+        self.link_label = QLabel("연결: (아직 없음)")
+        self.link_label.setWordWrap(True)
+        link_row.addWidget(self.link_label, 1)
         self.facing_combo = QComboBox()
         for code in NPC_DIRECTIONS:
-            self.facing_combo.addItem(NPC_DIRECTION_LABELS.get(code, code), code)
-        transfer.addRow("도착 방향", self.facing_combo)
-        transfer_buttons = QHBoxLayout()
-        self.set_transfer_button = QPushButton("이동 지정")
-        self.set_transfer_button.clicked.connect(self._set_transfer)
-        self.clear_transfer_button = QPushButton("이동 지우기")
+            self.facing_combo.addItem(f"도착 방향 {NPC_DIRECTION_LABELS.get(code, code)}", code)
+        self.facing_combo.currentIndexChanged.connect(self._on_facing_changed)
+        link_row.addWidget(self.facing_combo)
+        self.clear_transfer_button = QPushButton("이 출발 칸 연결 지우기")
         self.clear_transfer_button.clicked.connect(self._clear_transfer)
-        transfer_buttons.addWidget(self.set_transfer_button)
-        transfer_buttons.addWidget(self.clear_transfer_button)
-        transfer.addRow(transfer_buttons)
-        right.addWidget(transfer_box)
+        link_row.addWidget(self.clear_transfer_button)
+        center_layout.addLayout(link_row)
 
-        dialogue_box = QGroupBox("NPC 대화")
-        dialogue_layout = QVBoxLayout(dialogue_box)
-        self.npc_list = QListWidget()
-        self.npc_list.currentRowChanged.connect(self._on_npc_selected)
-        dialogue_layout.addWidget(self.npc_list)
-        self.dialogue_edit = QPlainTextEdit()
-        self.dialogue_edit.setPlaceholderText("한 줄에 대사 한 줄. 비우면 필드처럼 기본 대사를 씁니다.")
-        dialogue_layout.addWidget(self.dialogue_edit)
-        self.save_dialogue_button = QPushButton("대사 저장")
-        self.save_dialogue_button.clicked.connect(self._save_dialogue)
-        dialogue_layout.addWidget(self.save_dialogue_button)
-        right.addWidget(dialogue_box)
-        right.addStretch(1)
-        right_scroll.setWidget(right_host)
-        splitter.addWidget(right_scroll)
+        self.transfer_list = QListWidget()
+        self.transfer_list.setMaximumHeight(110)
+        self.transfer_list.itemClicked.connect(self._on_transfer_list_clicked)
+        center_layout.addWidget(QLabel("이 출발 맵의 이동 목록 (클릭하면 칸으로 이동)"))
+        center_layout.addWidget(self.transfer_list)
+        splitter.addWidget(center)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setStretchFactor(2, 0)
-        splitter.setSizes([340, 520, 320])
+        splitter.setSizes([320, 900])
 
     def append_log(self, message: str) -> None:
         self.log.appendPlainText(message)
@@ -278,8 +302,8 @@ class WorldPanel(QWidget):
         heroes = list_characters()
         current_main = str(self.main_map_combo.currentData() or self._world.main_map)
         current_hero = str(self.hero_combo.currentData() or self._world.protagonist)
-        current_to = str(self.to_map_combo.currentData() or "")
-        current_map = self._current_map
+        current_from = self._from_map or current_main
+        current_to = self._to_map
 
         self.main_map_combo.blockSignals(True)
         self.main_map_combo.clear()
@@ -299,24 +323,16 @@ class WorldPanel(QWidget):
         if index >= 0:
             self.hero_combo.setCurrentIndex(index)
 
-        self.to_map_combo.clear()
-        self.to_map_combo.addItem("선택", "")
-        for name in maps:
-            self.to_map_combo.addItem(name, name)
-        index = self.to_map_combo.findData(current_to)
-        if index >= 0:
-            self.to_map_combo.setCurrentIndex(index)
-
-        self.map_list.clear()
-        for name in maps:
-            self.map_list.addItem(name)
-        focus = current_map or str(self.main_map_combo.currentData() or self._world.main_map or "")
-        if focus:
-            matches = self.map_list.findItems(focus, Qt.MatchFlag.MatchExactly)
-            if matches:
-                self.map_list.setCurrentItem(matches[0])
-            else:
-                self._show_map(focus)
+        for combo, current in ((self.from_map_combo, current_from), (self.to_map_combo, current_to)):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("맵 선택", "")
+            for name in maps:
+                combo.addItem(name, name)
+            index = combo.findData(current)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            combo.blockSignals(False)
 
         self.library_combo.clear()
         worlds = list_worlds()
@@ -333,6 +349,18 @@ class WorldPanel(QWidget):
                 index = self.library_combo.findData(self._world.name)
                 if index >= 0:
                     self.library_combo.setCurrentIndex(index)
+
+        focus = current_from or str(self.main_map_combo.currentData() or "")
+        if focus:
+            self._load_from_map(focus)
+        if current_to:
+            self._load_to_map(current_to)
+        elif focus and len(maps) > 1:
+            other = next((name for name in maps if name != focus), "")
+            if other:
+                index = self.to_map_combo.findData(other)
+                if index >= 0:
+                    self.to_map_combo.setCurrentIndex(index)
 
     def _sync_world_from_form(self) -> None:
         self._world.name = self.name_edit.text().strip() or self._world.name
@@ -369,6 +397,10 @@ class WorldPanel(QWidget):
         self._world = world
         self._folder_name = world.name
         self.name_edit.setText(world.name)
+        self._from_map = world.main_map
+        self._to_map = ""
+        self._from_cell = None
+        self._to_cell = None
         self.reload_lists()
         index = self.main_map_combo.findData(world.main_map)
         if index >= 0:
@@ -376,10 +408,6 @@ class WorldPanel(QWidget):
         index = self.hero_combo.findData(world.protagonist)
         if index >= 0:
             self.hero_combo.setCurrentIndex(index)
-        if world.main_map:
-            matches = self.map_list.findItems(world.main_map, Qt.MatchFlag.MatchExactly)
-            if matches:
-                self.map_list.setCurrentItem(matches[0])
         self.append_log(f"월드를 불러왔습니다: {world.name}")
 
     def _delete_selected(self) -> None:
@@ -398,130 +426,242 @@ class WorldPanel(QWidget):
             self._world = WorldData(name="")
             self._folder_name = ""
             self.name_edit.clear()
+            self._from_map = ""
+            self._to_map = ""
+            self._from_cell = None
+            self._to_cell = None
         self.reload_lists()
         self.append_log(f"월드 삭제: {name}")
 
     def _on_main_map_chosen(self, *_args) -> None:
         name = str(self.main_map_combo.currentData() or "").strip()
         self._world.main_map = name
-        if not name:
-            return
-        matches = self.map_list.findItems(name, Qt.MatchFlag.MatchExactly)
-        if matches:
-            if self.map_list.currentItem() is matches[0]:
-                self._show_map(name)
+        if name:
+            index = self.from_map_combo.findData(name)
+            if index >= 0:
+                self.from_map_combo.setCurrentIndex(index)
             else:
-                self.map_list.setCurrentItem(matches[0])
-        else:
-            self._show_map(name)
+                self._load_from_map(name)
 
-    def _on_map_selected(self, name: str) -> None:
-        self._show_map(name.strip())
+    def _on_from_map_chosen(self, *_args) -> None:
+        name = str(self.from_map_combo.currentData() or "").strip()
+        self._load_from_map(name)
 
-    def _show_map(self, name: str) -> None:
-        self._current_map = name
-        self._selected_cell = None
-        self.cell_label.setText("칸을 선택하세요")
+    def _on_to_map_chosen(self, *_args) -> None:
+        name = str(self.to_map_combo.currentData() or "").strip()
+        self._load_to_map(name)
+
+    def _ensure_map(self, name: str) -> GameMap | None:
         if not name:
-            self.preview.set_map(None)
-            self.music_label.setText("음악 없음")
-            self.npc_list.clear()
-            return
+            return None
         try:
             game_map = self._maps.get(name) or load_map(name)
             game_map.ensure_npc_uids()
             self._maps[name] = game_map
+            return game_map
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "월드", str(exc))
+            return None
+
+    def _load_from_map(self, name: str) -> None:
+        self._from_map = name
+        self._from_cell = None
+        self.from_cell_label.setText("출발 칸: (없음)")
+        game_map = self._ensure_map(name)
+        if game_map is None:
+            self.from_preview.set_map(None)
+            self.music_label.setText("음악 없음")
+            self.npc_list.clear()
+            self.transfer_list.clear()
+            self._update_link_label()
             return
-        transfers = {
+        markers = {
             (item.from_x, item.from_y)
             for item in self._world.transfers
             if item.from_map == name
         }
-        self.preview.set_map(game_map, transfers=transfers)
-        music = self._world.music_for(name)
-        self.music_label.setText(music or "음악 없음")
+        self.from_preview.set_map(game_map, markers=markers)
+        self.music_label.setText(self._world.music_for(name) or "음악 없음")
         self._fill_npc_list(game_map)
+        self._fill_transfer_list()
+        self._refresh_to_markers()
+        self._update_link_label()
+
+    def _load_to_map(self, name: str) -> None:
+        self._to_map = name
+        self._to_cell = None
+        self.to_cell_label.setText("도착 칸: (없음)")
+        game_map = self._ensure_map(name)
+        if game_map is None:
+            self.to_preview.set_map(None)
+            self._update_link_label()
+            return
+        self.to_preview.set_map(game_map, markers=self._arrival_markers(name))
+        self._update_link_label()
+
+    def _arrival_markers(self, to_map: str) -> set[tuple[int, int]]:
+        if not self._from_map:
+            return set()
+        return {
+            (item.to_x, item.to_y)
+            for item in self._world.transfers
+            if item.from_map == self._from_map and item.to_map == to_map
+        }
+
+    def _refresh_to_markers(self) -> None:
+        game_map = self._maps.get(self._to_map)
+        if game_map is None:
+            return
+        self.to_preview.set_map(
+            game_map,
+            markers=self._arrival_markers(self._to_map),
+            selected=self._to_cell,
+        )
 
     def _fill_npc_list(self, game_map: GameMap) -> None:
         self.npc_list.clear()
         self.dialogue_edit.clear()
         for placed in game_map.npc_placements:
             npc = game_map.npc_defs[placed.npc_id - 1] if 0 < placed.npc_id <= len(game_map.npc_defs) else None
-            label = f"{npc.name if npc else 'NPC'} @ ({placed.x},{placed.y}) · uid {placed.uid}"
+            label = f"{npc.name if npc else 'NPC'} @ ({placed.x},{placed.y})"
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, placed.uid)
             self.npc_list.addItem(item)
 
-    def _on_cell_clicked(self, x: int, y: int) -> None:
-        self._selected_cell = (x, y)
-        self.cell_label.setText(f"{self._current_map} · ({x}, {y})")
-        transfer = self._world.transfer_at(self._current_map, x, y)
-        if transfer is None:
-            self.to_x_edit.setText(str(x))
-            self.to_y_edit.setText(str(y))
-            return
-        index = self.to_map_combo.findData(transfer.to_map)
-        if index >= 0:
-            self.to_map_combo.setCurrentIndex(index)
-        self.to_x_edit.setText(str(transfer.to_x))
-        self.to_y_edit.setText(str(transfer.to_y))
-        facing = self.facing_combo.findData(transfer.facing)
-        if facing >= 0:
-            self.facing_combo.setCurrentIndex(facing)
+    def _fill_transfer_list(self) -> None:
+        self.transfer_list.clear()
+        for item in self._world.transfers:
+            if item.from_map != self._from_map:
+                continue
+            text = (
+                f"({item.from_x},{item.from_y}) → {item.to_map} ({item.to_x},{item.to_y}) "
+                f"· {NPC_DIRECTION_LABELS.get(item.facing, item.facing)}"
+            )
+            row = QListWidgetItem(text)
+            row.setData(Qt.ItemDataRole.UserRole, (item.from_x, item.from_y, item.to_map, item.to_x, item.to_y))
+            self.transfer_list.addItem(row)
 
-    def _set_transfer(self) -> None:
-        if not self._current_map or self._selected_cell is None:
-            QMessageBox.information(self, "월드", "출발 맵의 칸을 먼저 고르세요.")
+    def _on_from_cell(self, x: int, y: int) -> None:
+        self._from_cell = (x, y)
+        self.from_cell_label.setText(f"출발 칸: ({x}, {y})")
+        transfer = self._world.transfer_at(self._from_map, x, y)
+        if transfer is not None:
+            index = self.to_map_combo.findData(transfer.to_map)
+            if index >= 0 and self.to_map_combo.currentIndex() != index:
+                self.to_map_combo.setCurrentIndex(index)
+            else:
+                self._to_map = transfer.to_map
+            self._to_cell = (transfer.to_x, transfer.to_y)
+            self.to_cell_label.setText(f"도착 칸: ({transfer.to_x}, {transfer.to_y})")
+            facing = self.facing_combo.findData(transfer.facing)
+            if facing >= 0:
+                self.facing_combo.blockSignals(True)
+                self.facing_combo.setCurrentIndex(facing)
+                self.facing_combo.blockSignals(False)
+            game_map = self._ensure_map(self._to_map)
+            if game_map is not None:
+                self.to_preview.set_map(
+                    game_map,
+                    markers=self._arrival_markers(self._to_map),
+                    selected=self._to_cell,
+                )
+        self._try_link()
+        self._update_link_label()
+
+    def _on_to_cell(self, x: int, y: int) -> None:
+        self._to_cell = (x, y)
+        self.to_cell_label.setText(f"도착 칸: ({x}, {y})")
+        self._try_link()
+        self._update_link_label()
+
+    def _try_link(self) -> None:
+        if not self._from_map or not self._to_map or self._from_cell is None or self._to_cell is None:
             return
-        to_map = str(self.to_map_combo.currentData() or "")
-        if not to_map:
-            QMessageBox.information(self, "월드", "도착 맵을 고르세요.")
-            return
-        try:
-            to_x = int(self.to_x_edit.text().strip())
-            to_y = int(self.to_y_edit.text().strip())
-        except ValueError:
-            QMessageBox.information(self, "월드", "도착 칸 좌표는 숫자여야 합니다.")
-            return
-        x, y = self._selected_cell
+        fx, fy = self._from_cell
+        tx, ty = self._to_cell
+        facing = str(self.facing_combo.currentData() or "S")
         self._world.set_transfer(
             MapTransfer(
-                from_map=self._current_map,
-                from_x=x,
-                from_y=y,
-                to_map=to_map,
-                to_x=to_x,
-                to_y=to_y,
-                facing=str(self.facing_combo.currentData() or "S"),
+                from_map=self._from_map,
+                from_x=fx,
+                from_y=fy,
+                to_map=self._to_map,
+                to_x=tx,
+                to_y=ty,
+                facing=facing,
             )
         )
-        self._refresh_preview_transfers()
-        self.append_log(f"이동: {self._current_map}({x},{y}) → {to_map}({to_x},{to_y})")
+        from_map = self._maps.get(self._from_map)
+        if from_map is not None:
+            markers = {
+                (item.from_x, item.from_y)
+                for item in self._world.transfers
+                if item.from_map == self._from_map
+            }
+            self.from_preview.set_map(from_map, markers=markers, selected=self._from_cell)
+        self._refresh_to_markers()
+        self._fill_transfer_list()
+        self.append_log(f"이동 연결: {self._from_map}({fx},{fy}) → {self._to_map}({tx},{ty})")
+
+    def _on_facing_changed(self, *_args) -> None:
+        if self._from_cell is None or self._to_cell is None or not self._from_map or not self._to_map:
+            return
+        self._try_link()
 
     def _clear_transfer(self) -> None:
-        if not self._current_map or self._selected_cell is None:
+        if not self._from_map or self._from_cell is None:
+            QMessageBox.information(self, "월드", "지울 출발 칸을 왼쪽 맵에서 고르세요.")
             return
-        x, y = self._selected_cell
-        self._world.remove_transfer(self._current_map, x, y)
-        self._refresh_preview_transfers()
-        self.append_log(f"이동 지점 삭제: {self._current_map}({x},{y})")
+        x, y = self._from_cell
+        self._world.remove_transfer(self._from_map, x, y)
+        self._to_cell = None
+        self.to_cell_label.setText("도착 칸: (없음)")
+        from_map = self._maps.get(self._from_map)
+        if from_map is not None:
+            markers = {
+                (item.from_x, item.from_y)
+                for item in self._world.transfers
+                if item.from_map == self._from_map
+            }
+            self.from_preview.set_map(from_map, markers=markers, selected=self._from_cell)
+        self._refresh_to_markers()
+        self._fill_transfer_list()
+        self._update_link_label()
+        self.append_log(f"이동 연결 삭제: {self._from_map}({x},{y})")
 
-    def _refresh_preview_transfers(self) -> None:
-        game_map = self._maps.get(self._current_map)
-        if game_map is None:
+    def _on_transfer_list_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, tuple) or len(data) != 5:
             return
-        transfers = {
-            (item.from_x, item.from_y)
-            for item in self._world.transfers
-            if item.from_map == self._current_map
-        }
-        self.preview.set_map(game_map, transfers=transfers, selected=self._selected_cell)
+        from_x, from_y, to_map, to_x, to_y = data
+        self._from_cell = (int(from_x), int(from_y))
+        self.from_cell_label.setText(f"출발 칸: ({from_x}, {from_y})")
+        self.from_preview.select_cell(self._from_cell)
+        index = self.to_map_combo.findData(str(to_map))
+        if index >= 0:
+            self.to_map_combo.setCurrentIndex(index)
+        self._to_cell = (int(to_x), int(to_y))
+        self.to_cell_label.setText(f"도착 칸: ({to_x}, {to_y})")
+        self.to_preview.select_cell(self._to_cell)
+        self._update_link_label()
+
+    def _update_link_label(self) -> None:
+        if self._from_map and self._from_cell and self._to_map and self._to_cell:
+            fx, fy = self._from_cell
+            tx, ty = self._to_cell
+            facing = NPC_DIRECTION_LABELS.get(str(self.facing_combo.currentData() or "S"), "남")
+            self.link_label.setText(
+                f"연결: {self._from_map} ({fx},{fy})  →  {self._to_map} ({tx},{ty})  · 도착 방향 {facing}"
+            )
+        elif self._from_map and self._from_cell:
+            fx, fy = self._from_cell
+            self.link_label.setText(f"연결: {self._from_map} ({fx},{fy}) → (오른쪽 맵에서 도착 칸을 누르세요)")
+        else:
+            self.link_label.setText("연결: (왼쪽에서 출발 칸, 오른쪽에서 도착 칸을 누르세요)")
 
     def _pick_music(self) -> None:
-        if not self._current_map:
-            QMessageBox.information(self, "월드", "맵을 먼저 고르세요.")
+        if not self._from_map:
+            QMessageBox.information(self, "월드", "출발 맵을 먼저 고르세요.")
             return
         self._sync_world_from_form()
         if not self._world.name.strip():
@@ -539,39 +679,41 @@ class WorldPanel(QWidget):
             return
         try:
             relative = copy_music_into_world(self._world.name, Path(path))
-            self._world.set_music(self._current_map, relative)
+            self._world.set_music(self._from_map, relative)
             save_world(self._world)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "월드", str(exc))
             return
         self.music_label.setText(relative)
-        self.append_log(f"{self._current_map} 음악: {relative}")
+        self.append_log(f"{self._from_map} 음악: {relative}")
 
     def _clear_music(self) -> None:
-        if not self._current_map:
+        if not self._from_map:
             return
-        self._world.set_music(self._current_map, "")
+        self._world.set_music(self._from_map, "")
         self.music_label.setText("음악 없음")
-        self.append_log(f"{self._current_map} 음악을 지웠습니다.")
+        self.append_log(f"{self._from_map} 음악을 지웠습니다.")
 
     def _on_npc_selected(self, row: int) -> None:
         item = self.npc_list.item(row)
-        if item is None or not self._current_map:
+        if item is None or not self._from_map:
             self.dialogue_edit.clear()
             return
         uid = int(item.data(Qt.ItemDataRole.UserRole) or 0)
-        lines = self._world.dialogue_for(self._current_map, uid)
+        lines = self._world.dialogue_for(self._from_map, uid)
         self.dialogue_edit.setPlainText("\n".join(lines))
 
     def _save_dialogue(self) -> None:
         item = self.npc_list.currentItem()
-        if item is None or not self._current_map:
+        if item is None or not self._from_map:
             QMessageBox.information(self, "월드", "NPC를 먼저 고르세요.")
             return
         uid = int(item.data(Qt.ItemDataRole.UserRole) or 0)
         lines = self.dialogue_edit.toPlainText().splitlines()
-        self._world.set_dialogue(self._current_map, uid, lines)
-        self.append_log(f"대사 저장: {self._current_map} uid {uid} ({len([line for line in lines if line.strip()])}줄)")
+        self._world.set_dialogue(self._from_map, uid, lines)
+        self.append_log(
+            f"대사 저장: {self._from_map} uid {uid} ({len([line for line in lines if line.strip()])}줄)"
+        )
 
     def _test_game(self) -> None:
         self._sync_world_from_form()
@@ -584,7 +726,6 @@ class WorldPanel(QWidget):
         if not self._world.name.strip():
             self._world.name = "테스트"
         try:
-            # Persist so music paths resolve under the world folder.
             if not world_exists(self._world.name):
                 save_world(self._world)
                 self._folder_name = self._world.name
