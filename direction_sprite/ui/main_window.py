@@ -1644,7 +1644,7 @@ class MainWindow(QMainWindow):
     def _on_map_saved(self, name: str) -> None:
         self._reload_map_list(name)
         if hasattr(self, "world_panel"):
-            self.world_panel.reload_lists()
+            self.world_panel.note_map_saved(name)
         self.statusBar().showMessage(f"맵 저장: {name}")
 
     def _reload_map_list(self, select: str | None = None) -> None:

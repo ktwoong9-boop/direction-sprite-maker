@@ -205,8 +205,13 @@ class WorldPanel(QWidget):
         self._dialogue_dialog: DialogueEditorDialog | None = None
         self._dialogue_uid = 0
         self._filling_npcs = False
+        self._lists_ready = False
         self._build()
-        self.reload_lists()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._lists_ready:
+            self.reload_lists()
 
     def _build(self) -> None:
         root = QHBoxLayout(self)
@@ -380,7 +385,13 @@ class WorldPanel(QWidget):
     def append_log(self, message: str) -> None:
         self.log.appendPlainText(message)
 
+    def note_map_saved(self, name: str) -> None:
+        self._maps.pop(name, None)
+        if self._lists_ready:
+            self.reload_lists()
+
     def reload_lists(self) -> None:
+        self._lists_ready = True
         maps = list_maps()
         heroes = list_characters()
         current_main = str(self.main_map_combo.currentData() or self._world.main_map)

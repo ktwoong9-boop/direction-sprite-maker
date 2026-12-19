@@ -121,11 +121,13 @@ class GameMap:
         *,
         source: str = "",
         reuse: bool = False,
+        repair: bool = True,
     ) -> int:
         """Return the 1-based terrain id.
 
         A saved tileset that is already on the map is selected again.
         Pictures already used by painted cells stay as they are.
+        Saved maps pass repair=False so loading does not rebuild every tile again.
         """
         if len(tiles) != TILE_COUNT:
             raise ValueError("바닥 타일 16장이 필요합니다.")
@@ -135,7 +137,7 @@ class GameMap:
             for index, terrain in enumerate(self.terrains):
                 if terrain.source == key:
                     return index + 1
-        copies = repair_tiles(tiles)
+        copies = repair_tiles(tiles) if repair else [tile.copy() for tile in tiles]
         self.terrains.append(TerrainSet(label, copies, key))
         return len(self.terrains)
 
@@ -859,13 +861,14 @@ def _read_map(folder: Path) -> GameMap:
                 tiles,
                 str(item.get("name") or ""),
                 source=str(item.get("source") or ""),
+                repair=False,
             )
     else:
         tiles = [
             _load_rgba(folder / "tiles" / str(filename))
             for filename in data.get("tiles") or []
         ]
-        game_map.add_terrain(tiles, str(data.get("filled_material") or "바닥"))
+        game_map.add_terrain(tiles, str(data.get("filled_material") or "바닥"), repair=False)
     for item in data.get("props") or []:
         if not isinstance(item, dict):
             continue
