@@ -29,7 +29,7 @@ from direction_sprite.npc import (
 )
 from direction_sprite.npc_library import make_dialogue_face
 from direction_sprite.walk import FOOT_PAD, combat_facing, match_motions, run_lifts
-from direction_sprite.world import DialogueNode, WorldData, nodes_from_lines
+from direction_sprite.world import SPEAKER_HERO, DialogueNode, WorldData, nodes_from_lines
 from direction_sprite.world_library import resolve_music_path
 from direction_sprite.worldmap import GameMap, MapNpcDef, load_map
 
@@ -92,6 +92,8 @@ class _TalkState:
     node_id: str
     face: QPixmap | None = None
     choice_index: int = 0
+    hero_name: str = "주인공"
+    hero_face: QPixmap | None = None
 
     def current(self) -> DialogueNode | None:
         return self.nodes.get(self.node_id)
@@ -103,6 +105,20 @@ class _TalkState:
     def choices(self) -> list:
         node = self.current()
         return list(node.choices) if node is not None else []
+
+    def speaker(self) -> str:
+        node = self.current()
+        return node.speaker if node is not None else "npc"
+
+    def display_name(self) -> str:
+        if self.speaker() == SPEAKER_HERO:
+            return self.hero_name or "주인공"
+        return self.name
+
+    def display_face(self) -> QPixmap | None:
+        if self.speaker() == SPEAKER_HERO:
+            return self.hero_face
+        return self.face
 
 
 @dataclass
@@ -573,7 +589,8 @@ class GameCanvas(QWidget):
         painter.setBrush(QColor(16, 18, 26, 150))
         painter.drawRoundedRect(box, 12, 12)
         text_left = box.left() + 16
-        if talk.face is not None and not talk.face.isNull():
+        face = talk.display_face()
+        if face is not None and not face.isNull():
             face_size = 92.0
             face_rect = QRectF(
                 box.left() + 14,
@@ -586,8 +603,8 @@ class GameCanvas(QWidget):
             painter.drawRoundedRect(face_rect.adjusted(-4, -4, 4, 4), 8, 8)
             painter.drawPixmap(
                 face_rect,
-                talk.face,
-                QRectF(0, 0, talk.face.width(), talk.face.height()),
+                face,
+                QRectF(0, 0, face.width(), face.height()),
             )
             text_left = face_rect.right() + 16
         title = QFont(painter.font())
@@ -598,7 +615,7 @@ class GameCanvas(QWidget):
         painter.drawText(
             QRectF(text_left, box.top() + 12, box.right() - text_left - 16, 24),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            talk.name,
+            talk.display_name(),
         )
         body = QFont(painter.font())
         body.setBold(False)
@@ -1013,6 +1030,8 @@ class GameCanvas(QWidget):
         if not nodes or not start_id:
             return
         face = cache.npc_faces[actor.def_index] if actor.def_index < len(cache.npc_faces) else None
+        hero_name = (self._world.protagonist if self._world is not None else "") or "주인공"
+        hero_face = self._idle.get("S") or (next(iter(self._idle.values())) if self._idle else None)
         self._talk = _TalkState(
             def_index=actor.def_index,
             placement_uid=actor.placement_uid,
@@ -1020,6 +1039,8 @@ class GameCanvas(QWidget):
             nodes=nodes,
             node_id=start_id,
             face=face,
+            hero_name=hero_name,
+            hero_face=hero_face,
         )
         facing = facing_code(self._position.x() - actor.x, self._position.y() - actor.y, 4)
         if facing:

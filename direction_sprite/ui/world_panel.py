@@ -8,6 +8,7 @@ from pathlib import Path
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPixmap
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -30,8 +31,9 @@ from direction_sprite.library import list_characters
 from direction_sprite.npc import NPC_DIRECTION_LABELS, NPC_DIRECTIONS
 from direction_sprite.ui.game_view import GameWindow, render_map_overview
 from direction_sprite.world import (
-    DialogueChoice,
-    DialogueNode,
+    SPEAKER_HERO,
+    SPEAKER_NPC,
+    DialogueBeat,
     MapTransfer,
     WorldData,
     opposite_facing,
@@ -146,9 +148,8 @@ class WorldPanel(QWidget):
         self._from_cell: tuple[int, int] | None = None
         self._to_cell: tuple[int, int] | None = None
         self._game_window: GameWindow | None = None
-        self._dialogue_nodes: list[DialogueNode] = []
-        self._dialogue_start = ""
-        self._dialogue_node_id = ""
+        self._dialogue_beats: list[DialogueBeat] = []
+        self._dialogue_index = -1
         self._loading_dialogue = False
         self._build()
         self.reload_lists()
@@ -218,56 +219,43 @@ class WorldPanel(QWidget):
         self.npc_list.setFixedHeight(88)
         self.npc_list.currentRowChanged.connect(self._on_npc_selected)
         dialogue_layout.addWidget(self.npc_list)
-        dialogue_layout.addWidget(QLabel("대화 노드"))
-        self.node_list = QListWidget()
-        self.node_list.setFixedHeight(72)
-        self.node_list.currentRowChanged.connect(self._on_node_selected)
-        dialogue_layout.addWidget(self.node_list)
-        node_buttons = QHBoxLayout()
-        self.add_node_button = QPushButton("노드 추가")
-        self.add_node_button.clicked.connect(self._add_dialogue_node)
-        self.remove_node_button = QPushButton("노드 삭제")
-        self.remove_node_button.clicked.connect(self._remove_dialogue_node)
-        self.start_node_button = QPushButton("시작 노드")
-        self.start_node_button.clicked.connect(self._mark_start_node)
-        node_buttons.addWidget(self.add_node_button)
-        node_buttons.addWidget(self.remove_node_button)
-        node_buttons.addWidget(self.start_node_button)
-        dialogue_layout.addLayout(node_buttons)
-        self.node_text = QPlainTextEdit()
-        self.node_text.setPlaceholderText("이 노드에서 NPC가 하는 말")
-        self.node_text.setFixedHeight(64)
-        self.node_text.textChanged.connect(self._commit_current_node)
-        dialogue_layout.addWidget(self.node_text)
-        next_row = QHBoxLayout()
-        next_row.addWidget(QLabel("다음"))
-        self.next_combo = QComboBox()
-        self.next_combo.currentIndexChanged.connect(self._commit_current_node)
-        next_row.addWidget(self.next_combo, 1)
-        dialogue_layout.addLayout(next_row)
-        dialogue_layout.addWidget(QLabel("선택지 (있으면 다음 대신 사용)"))
-        self.choice_list = QListWidget()
-        self.choice_list.setFixedHeight(64)
-        self.choice_list.currentRowChanged.connect(self._on_choice_selected)
-        dialogue_layout.addWidget(self.choice_list)
-        self.choice_text = QLineEdit()
-        self.choice_text.setPlaceholderText("플레이어 답변")
-        self.choice_text.editingFinished.connect(self._commit_current_choice)
-        dialogue_layout.addWidget(self.choice_text)
-        choice_next_row = QHBoxLayout()
-        choice_next_row.addWidget(QLabel("답 다음"))
-        self.choice_next_combo = QComboBox()
-        self.choice_next_combo.currentIndexChanged.connect(self._commit_current_choice)
-        choice_next_row.addWidget(self.choice_next_combo, 1)
-        dialogue_layout.addLayout(choice_next_row)
-        choice_buttons = QHBoxLayout()
-        self.add_choice_button = QPushButton("선택지 추가")
-        self.add_choice_button.clicked.connect(self._add_choice)
-        self.remove_choice_button = QPushButton("선택지 삭제")
-        self.remove_choice_button.clicked.connect(self._remove_choice)
-        choice_buttons.addWidget(self.add_choice_button)
-        choice_buttons.addWidget(self.remove_choice_button)
-        dialogue_layout.addLayout(choice_buttons)
+        dialogue_layout.addWidget(QLabel("대화 순서"))
+        self.script_list = QListWidget()
+        self.script_list.setFixedHeight(120)
+        self.script_list.currentRowChanged.connect(self._on_beat_selected)
+        dialogue_layout.addWidget(self.script_list)
+        speaker_row = QHBoxLayout()
+        speaker_row.addWidget(QLabel("말하는 사람"))
+        self.speaker_combo = QComboBox()
+        self.speaker_combo.addItem("NPC", SPEAKER_NPC)
+        self.speaker_combo.addItem("주인공", SPEAKER_HERO)
+        self.speaker_combo.currentIndexChanged.connect(self._on_speaker_changed)
+        speaker_row.addWidget(self.speaker_combo, 1)
+        dialogue_layout.addLayout(speaker_row)
+        self.choice_check = QCheckBox("이 주인공 대사를 답변 선택지로 보여 주기")
+        self.choice_check.toggled.connect(self._commit_current_beat)
+        dialogue_layout.addWidget(self.choice_check)
+        self.beat_text = QPlainTextEdit()
+        self.beat_text.setPlaceholderText("대사를 적으세요")
+        self.beat_text.setFixedHeight(64)
+        self.beat_text.textChanged.connect(self._commit_current_beat)
+        dialogue_layout.addWidget(self.beat_text)
+        add_row = QHBoxLayout()
+        self.add_beat_button = QPushButton("다음 대사 추가")
+        self.add_beat_button.clicked.connect(self._add_dialogue_beat)
+        add_row.addWidget(self.add_beat_button)
+        dialogue_layout.addLayout(add_row)
+        move_row = QHBoxLayout()
+        self.beat_up_button = QPushButton("위로")
+        self.beat_up_button.clicked.connect(lambda: self._move_dialogue_beat(-1))
+        self.beat_down_button = QPushButton("아래로")
+        self.beat_down_button.clicked.connect(lambda: self._move_dialogue_beat(1))
+        self.remove_beat_button = QPushButton("삭제")
+        self.remove_beat_button.clicked.connect(self._remove_dialogue_beat)
+        move_row.addWidget(self.beat_up_button)
+        move_row.addWidget(self.beat_down_button)
+        move_row.addWidget(self.remove_beat_button)
+        dialogue_layout.addLayout(move_row)
         self.save_dialogue_button = QPushButton("대사 저장")
         self.save_dialogue_button.clicked.connect(self._save_dialogue)
         dialogue_layout.addWidget(self.save_dialogue_button)
@@ -827,215 +815,145 @@ class WorldPanel(QWidget):
         entry = self._world.dialogue_entry(self._from_map, uid)
         self._loading_dialogue = True
         if entry is None:
-            self._dialogue_nodes = []
-            self._dialogue_start = ""
+            self._dialogue_beats = []
         else:
-            self._dialogue_nodes = [
-                DialogueNode(
-                    id=node.id,
-                    text=node.text,
-                    next_id=node.next_id,
-                    choices=[DialogueChoice(choice.text, choice.next_id) for choice in node.choices],
-                )
-                for node in entry.nodes
+            source = entry.script or [
+                DialogueBeat(speaker=SPEAKER_NPC, text=line) for line in entry.spoken_lines()
             ]
-            self._dialogue_start = entry.start
-        self._dialogue_node_id = self._dialogue_start or (self._dialogue_nodes[0].id if self._dialogue_nodes else "")
-        self._refresh_node_list()
+            self._dialogue_beats = [
+                DialogueBeat(speaker=beat.speaker, text=beat.text, choice=beat.choice) for beat in source
+            ]
+        if not self._dialogue_beats:
+            self._dialogue_beats = [DialogueBeat(speaker=SPEAKER_NPC, text="")]
+        self._dialogue_index = 0
+        self._refresh_script_list()
         self._loading_dialogue = False
-        self._load_current_node()
+        self._load_current_beat()
 
     def _clear_dialogue_editor(self) -> None:
         self._loading_dialogue = True
-        self._dialogue_nodes = []
-        self._dialogue_start = ""
-        self._dialogue_node_id = ""
-        self.node_list.clear()
-        self.node_text.clear()
-        self.next_combo.clear()
-        self.choice_list.clear()
-        self.choice_text.clear()
-        self.choice_next_combo.clear()
+        self._dialogue_beats = []
+        self._dialogue_index = -1
+        self.script_list.clear()
+        self.beat_text.clear()
+        self.speaker_combo.setCurrentIndex(0)
+        self.choice_check.setChecked(False)
+        self.choice_check.setEnabled(False)
         self._loading_dialogue = False
 
-    def _node_by_id(self, node_id: str) -> DialogueNode | None:
-        for node in self._dialogue_nodes:
-            if node.id == node_id:
-                return node
-        return None
+    def _speaker_label(self, speaker: str) -> str:
+        return "주인공" if speaker == SPEAKER_HERO else "NPC"
 
-    def _next_node_id(self) -> str:
-        used = {node.id for node in self._dialogue_nodes}
-        index = 1
-        while f"n{index}" in used:
-            index += 1
-        return f"n{index}"
+    def _refresh_script_list(self) -> None:
+        current = self._dialogue_index
+        self.script_list.blockSignals(True)
+        self.script_list.clear()
+        for index, beat in enumerate(self._dialogue_beats):
+            preview = beat.text.strip() or "(빈 대사)"
+            mark = "선택 · " if beat.choice else ""
+            self.script_list.addItem(f"{index + 1}. {mark}{self._speaker_label(beat.speaker)}  {preview[:22]}")
+        if 0 <= current < len(self._dialogue_beats):
+            self.script_list.setCurrentRow(current)
+        self.script_list.blockSignals(False)
 
-    def _fill_next_combo(self, combo: QComboBox, selected: str) -> None:
-        combo.blockSignals(True)
-        combo.clear()
-        combo.addItem("대화 끝", "")
-        for node in self._dialogue_nodes:
-            preview = node.text.strip() or node.id
-            combo.addItem(f"{node.id}: {preview[:18]}", node.id)
-        index = combo.findData(selected)
-        combo.setCurrentIndex(index if index >= 0 else 0)
-        combo.blockSignals(False)
-
-    def _refresh_node_list(self) -> None:
-        current = self._dialogue_node_id
-        self.node_list.blockSignals(True)
-        self.node_list.clear()
-        selected_row = 0
-        for row, node in enumerate(self._dialogue_nodes):
-            mark = "★ " if node.id == self._dialogue_start else ""
-            preview = node.text.strip() or "(빈 대사)"
-            item = QListWidgetItem(f"{mark}{node.id}  {preview[:20]}")
-            item.setData(Qt.ItemDataRole.UserRole, node.id)
-            self.node_list.addItem(item)
-            if node.id == current:
-                selected_row = row
-        if self._dialogue_nodes:
-            self.node_list.setCurrentRow(selected_row)
-            self._dialogue_node_id = str(self.node_list.item(selected_row).data(Qt.ItemDataRole.UserRole) or "")
-        self.node_list.blockSignals(False)
-
-    def _load_current_node(self) -> None:
+    def _load_current_beat(self) -> None:
         self._loading_dialogue = True
-        node = self._node_by_id(self._dialogue_node_id)
-        self.node_text.setPlainText(node.text if node is not None else "")
-        self._fill_next_combo(self.next_combo, node.next_id if node is not None else "")
-        self.next_combo.setEnabled(node is None or not node.choices)
-        self.choice_list.clear()
-        if node is not None:
-            for choice in node.choices:
-                self.choice_list.addItem(choice.text)
-            if node.choices:
-                self.choice_list.setCurrentRow(0)
-        self._loading_dialogue = False
-        self._on_choice_selected(self.choice_list.currentRow())
-
-    def _on_node_selected(self, row: int) -> None:
-        if self._loading_dialogue:
-            return
-        self._commit_current_node()
-        item = self.node_list.item(row)
-        self._dialogue_node_id = str(item.data(Qt.ItemDataRole.UserRole) or "") if item is not None else ""
-        self._load_current_node()
-
-    def _commit_current_node(self, *_args) -> None:
-        if self._loading_dialogue:
-            return
-        node = self._node_by_id(self._dialogue_node_id)
-        if node is None:
-            return
-        node.text = self.node_text.toPlainText().strip()
-        if node.choices:
-            node.next_id = ""
+        if 0 <= self._dialogue_index < len(self._dialogue_beats):
+            beat = self._dialogue_beats[self._dialogue_index]
+            self.speaker_combo.setCurrentIndex(1 if beat.speaker == SPEAKER_HERO else 0)
+            self.choice_check.setEnabled(beat.speaker == SPEAKER_HERO)
+            self.choice_check.setChecked(beat.choice and beat.speaker == SPEAKER_HERO)
+            self.beat_text.setPlainText(beat.text)
         else:
-            node.next_id = str(self.next_combo.currentData() or "")
-        self._refresh_node_list()
-
-    def _on_choice_selected(self, row: int) -> None:
-        node = self._node_by_id(self._dialogue_node_id)
-        self._loading_dialogue = True
-        if node is None or row < 0 or row >= len(node.choices):
-            self.choice_text.clear()
-            self._fill_next_combo(self.choice_next_combo, "")
-        else:
-            choice = node.choices[row]
-            self.choice_text.setText(choice.text)
-            self._fill_next_combo(self.choice_next_combo, choice.next_id)
+            self.speaker_combo.setCurrentIndex(0)
+            self.choice_check.setEnabled(False)
+            self.choice_check.setChecked(False)
+            self.beat_text.clear()
         self._loading_dialogue = False
 
-    def _commit_current_choice(self, *_args) -> None:
+    def _on_beat_selected(self, row: int) -> None:
         if self._loading_dialogue:
             return
-        node = self._node_by_id(self._dialogue_node_id)
-        row = self.choice_list.currentRow()
-        if node is None or row < 0 or row >= len(node.choices):
-            return
-        text = self.choice_text.text().strip()
-        if text:
-            node.choices[row].text = text
-        node.choices[row].next_id = str(self.choice_next_combo.currentData() or "")
-        node.next_id = ""
-        self.choice_list.item(row).setText(node.choices[row].text)
-        self._refresh_node_list()
+        self._commit_current_beat()
+        self._dialogue_index = row
+        self._load_current_beat()
 
-    def _add_dialogue_node(self) -> None:
+    def _on_speaker_changed(self, *_args) -> None:
+        if self._loading_dialogue:
+            return
+        hero = str(self.speaker_combo.currentData() or "") == SPEAKER_HERO
+        self.choice_check.setEnabled(hero)
+        if not hero:
+            self.choice_check.setChecked(False)
+        self._commit_current_beat()
+
+    def _commit_current_beat(self, *_args) -> None:
+        if self._loading_dialogue:
+            return
+        if not (0 <= self._dialogue_index < len(self._dialogue_beats)):
+            return
+        speaker = str(self.speaker_combo.currentData() or SPEAKER_NPC)
+        self._dialogue_beats[self._dialogue_index] = DialogueBeat(
+            speaker=speaker,
+            text=self.beat_text.toPlainText().strip(),
+            choice=self.choice_check.isChecked() and speaker == SPEAKER_HERO,
+        )
+        self._refresh_script_list()
+
+    def _add_dialogue_beat(self) -> None:
         if self.npc_list.currentItem() is None:
             QMessageBox.information(self, "월드", "NPC를 먼저 고르세요.")
             return
-        self._commit_current_node()
-        node_id = self._next_node_id()
-        self._dialogue_nodes.append(DialogueNode(id=node_id, text=""))
-        if not self._dialogue_start:
-            self._dialogue_start = node_id
-        self._dialogue_node_id = node_id
-        self._refresh_node_list()
-        self._load_current_node()
-        self.node_text.setFocus()
-
-    def _remove_dialogue_node(self) -> None:
-        node_id = self._dialogue_node_id
-        if not node_id:
+        self._commit_current_beat()
+        if self._dialogue_beats and not self._dialogue_beats[-1].text.strip() and self._dialogue_index == len(self._dialogue_beats) - 1:
+            self.beat_text.setFocus()
             return
-        self._dialogue_nodes = [node for node in self._dialogue_nodes if node.id != node_id]
-        for node in self._dialogue_nodes:
-            if node.next_id == node_id:
-                node.next_id = ""
-            for choice in node.choices:
-                if choice.next_id == node_id:
-                    choice.next_id = ""
-        if self._dialogue_start == node_id:
-            self._dialogue_start = self._dialogue_nodes[0].id if self._dialogue_nodes else ""
-        self._dialogue_node_id = self._dialogue_start
-        self._refresh_node_list()
-        self._load_current_node()
+        last_speaker = self._dialogue_beats[-1].speaker if self._dialogue_beats else SPEAKER_HERO
+        next_speaker = SPEAKER_NPC if last_speaker == SPEAKER_HERO else SPEAKER_HERO
+        if not self._dialogue_beats:
+            next_speaker = SPEAKER_NPC
+        self._dialogue_beats.append(DialogueBeat(speaker=next_speaker, text=""))
+        self._dialogue_index = len(self._dialogue_beats) - 1
+        self._refresh_script_list()
+        self._load_current_beat()
+        self.beat_text.setFocus()
 
-    def _mark_start_node(self) -> None:
-        if not self._dialogue_node_id:
+    def _remove_dialogue_beat(self) -> None:
+        if not (0 <= self._dialogue_index < len(self._dialogue_beats)):
             return
-        self._dialogue_start = self._dialogue_node_id
-        self._refresh_node_list()
+        del self._dialogue_beats[self._dialogue_index]
+        if self._dialogue_index >= len(self._dialogue_beats):
+            self._dialogue_index = len(self._dialogue_beats) - 1
+        self._refresh_script_list()
+        self._load_current_beat()
 
-    def _add_choice(self) -> None:
-        node = self._node_by_id(self._dialogue_node_id)
-        if node is None:
-            QMessageBox.information(self, "월드", "노드를 먼저 추가하세요.")
+    def _move_dialogue_beat(self, delta: int) -> None:
+        index = self._dialogue_index
+        target = index + delta
+        if not (0 <= index < len(self._dialogue_beats) and 0 <= target < len(self._dialogue_beats)):
             return
-        self._commit_current_node()
-        node.choices.append(DialogueChoice(text="새 답변", next_id=""))
-        node.next_id = ""
-        self._load_current_node()
-        self.choice_list.setCurrentRow(len(node.choices) - 1)
-        self.choice_text.setFocus()
-        self.choice_text.selectAll()
-
-    def _remove_choice(self) -> None:
-        node = self._node_by_id(self._dialogue_node_id)
-        row = self.choice_list.currentRow()
-        if node is None or row < 0 or row >= len(node.choices):
-            return
-        del node.choices[row]
-        self._load_current_node()
+        self._commit_current_beat()
+        self._dialogue_beats[index], self._dialogue_beats[target] = (
+            self._dialogue_beats[target],
+            self._dialogue_beats[index],
+        )
+        self._dialogue_index = target
+        self._refresh_script_list()
+        self._load_current_beat()
 
     def _save_dialogue(self) -> None:
         item = self.npc_list.currentItem()
         if item is None or not self._from_map:
             QMessageBox.information(self, "월드", "NPC를 먼저 고르세요.")
             return
-        self._commit_current_node()
-        self._commit_current_choice()
+        self._commit_current_beat()
         uid = int(item.data(Qt.ItemDataRole.UserRole) or 0)
-        empty = [node.id for node in self._dialogue_nodes if not node.text.strip()]
-        if empty:
-            QMessageBox.information(self, "월드", "대사가 비어 있는 노드가 있습니다.")
+        if any(not beat.text.strip() for beat in self._dialogue_beats):
+            QMessageBox.information(self, "월드", "대사가 비어 있는 줄이 있습니다.")
             return
-        self._world.set_dialogue_graph(self._from_map, uid, self._dialogue_start, self._dialogue_nodes)
+        self._world.set_dialogue_script(self._from_map, uid, self._dialogue_beats)
         saved = self._world.dialogue_entry(self._from_map, uid)
-        saved_count = len(saved.nodes) if saved is not None else 0
+        saved_count = len(saved.script) if saved is not None else 0
         if self._world.name.strip():
             try:
                 save_world(self._world)
@@ -1043,10 +961,10 @@ class WorldPanel(QWidget):
             except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, "월드", str(exc))
                 return
-        self.append_log(f"대사 저장: {self._from_map} uid {uid} ({saved_count}노드)")
+        self.append_log(f"대사 저장: {self._from_map} uid {uid} ({saved_count}줄)")
 
     def _test_game(self) -> None:
-        if self.npc_list.currentItem() is not None and self._dialogue_nodes:
+        if self.npc_list.currentItem() is not None and self._dialogue_beats:
             self._save_dialogue()
         self._sync_world_from_form()
         if not self._world.main_map.strip():

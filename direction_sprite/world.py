@@ -54,6 +54,26 @@ class DialogueChoice:
     next_id: str = ""
 
 
+SPEAKER_NPC = "npc"
+SPEAKER_HERO = "hero"
+
+
+def normalize_speaker(value: str) -> str:
+    text = str(value or "").strip().lower()
+    if text in {SPEAKER_HERO, "player", "protagonist", "주인공"}:
+        return SPEAKER_HERO
+    return SPEAKER_NPC
+
+
+@dataclass
+class DialogueBeat:
+    """One authored line in conversation order."""
+
+    speaker: str
+    text: str
+    choice: bool = False
+
+
 @dataclass
 class DialogueNode:
     """One spoken beat. Choices branch; otherwise `next_id` continues or ends."""
@@ -62,6 +82,7 @@ class DialogueNode:
     text: str
     next_id: str = ""
     choices: list[DialogueChoice] = field(default_factory=list)
+    speaker: str = SPEAKER_NPC
 
 
 @dataclass
@@ -73,6 +94,7 @@ class NpcDialogue:
     lines: list[str] = field(default_factory=list)
     start: str = ""
     nodes: list[DialogueNode] = field(default_factory=list)
+    script: list[DialogueBeat] = field(default_factory=list)
 
     def node_map(self) -> dict[str, DialogueNode]:
         return {node.id: node for node in self.nodes if node.id}
@@ -91,14 +113,69 @@ class NpcDialogue:
 
 def nodes_from_lines(lines: list[str]) -> tuple[str, list[DialogueNode]]:
     """Turn a linear script into nodes that Space can walk in order."""
-    cleaned = [line.strip() for line in lines if line.strip()]
-    nodes: list[DialogueNode] = []
-    for index, line in enumerate(cleaned):
-        node_id = f"n{index + 1}"
-        next_id = f"n{index + 2}" if index + 1 < len(cleaned) else ""
-        nodes.append(DialogueNode(id=node_id, text=line, next_id=next_id))
+    return nodes_from_script([DialogueBeat(SPEAKER_NPC, line) for line in lines])
+
+
+def clean_script(beats: list[DialogueBeat]) -> list[DialogueBeat]:
+    cleaned: list[DialogueBeat] = []
+    for beat in beats:
+        text = beat.text.strip()
+        if not text:
+            continue
+        speaker = normalize_speaker(beat.speaker)
+        cleaned.append(
+            DialogueBeat(
+                speaker=speaker,
+                text=text,
+                choice=bool(beat.choice) and speaker == SPEAKER_HERO,
+            )
+        )
+    return cleaned
+
+
+def nodes_from_script(beats: list[DialogueBeat]) -> tuple[str, list[DialogueNode]]:
+    """Compile an ordered script into playable nodes.
+
+    Consecutive protagonist lines marked as choices become answers on the
+    previous spoken line, then play continues after that choice block.
+    """
+    cleaned = clean_script(beats)
+    nodes = [
+        DialogueNode(id=f"n{index + 1}", text=beat.text, speaker=beat.speaker)
+        for index, beat in enumerate(cleaned)
+    ]
+    index = 0
+    while index < len(nodes):
+        next_index = index + 1
+        choice_indexes: list[int] = []
+        while next_index < len(cleaned) and cleaned[next_index].choice:
+            choice_indexes.append(next_index)
+            next_index += 1
+        if choice_indexes:
+            after_id = nodes[next_index].id if next_index < len(nodes) else ""
+            nodes[index].choices = [
+                DialogueChoice(text=cleaned[choice_index].text, next_id=nodes[choice_index].id)
+                for choice_index in choice_indexes
+            ]
+            nodes[index].next_id = ""
+            for choice_index in choice_indexes:
+                nodes[choice_index].next_id = after_id
+            index = next_index
+            continue
+        nodes[index].next_id = nodes[index + 1].id if index + 1 < len(nodes) else ""
+        index += 1
     start = nodes[0].id if nodes else ""
     return start, nodes
+
+
+def script_from_nodes(nodes: list[DialogueNode]) -> list[DialogueBeat]:
+    beats: list[DialogueBeat] = []
+    for node in nodes:
+        beats.append(DialogueBeat(speaker=normalize_speaker(node.speaker), text=node.text, choice=False))
+        for choice in node.choices:
+            if choice.text.strip():
+                beats.append(DialogueBeat(speaker=SPEAKER_HERO, text=choice.text.strip(), choice=True))
+    return beats
 
 
 def dialogue_from_json(item: dict) -> NpcDialogue:
@@ -124,11 +201,31 @@ def dialogue_from_json(item: dict) -> NpcDialogue:
                 text=str(raw.get("text") or "").strip(),
                 next_id=str(raw.get("next") or "").strip(),
                 choices=choices,
+                speaker=normalize_speaker(str(raw.get("speaker") or SPEAKER_NPC)),
+            )
+        )
+    script: list[DialogueBeat] = []
+    for raw in item.get("script") or []:
+        if not isinstance(raw, dict):
+            continue
+        text = str(raw.get("text") or "").strip()
+        if not text:
+            continue
+        script.append(
+            DialogueBeat(
+                speaker=normalize_speaker(str(raw.get("speaker") or SPEAKER_NPC)),
+                text=text,
+                choice=bool(raw.get("choice")),
             )
         )
     start = str(item.get("start") or "").strip()
-    if not nodes and lines:
+    if script:
+        start, nodes = nodes_from_script(script)
+    elif not nodes and lines:
         start, nodes = nodes_from_lines(lines)
+        script = [DialogueBeat(SPEAKER_NPC, line) for line in lines]
+    elif nodes and not script:
+        script = script_from_nodes(nodes)
     if nodes and start not in {node.id for node in nodes}:
         start = nodes[0].id
     if not lines:
@@ -139,6 +236,7 @@ def dialogue_from_json(item: dict) -> NpcDialogue:
         lines=lines,
         start=start,
         nodes=nodes,
+        script=script,
     )
 
 
@@ -152,12 +250,19 @@ def dialogue_to_json(item: NpcDialogue) -> dict[str, object]:
         "uid": item.placement_uid,
         "lines": item.spoken_lines(),
     }
+    script = list(item.script) or script_from_nodes(nodes)
+    if script:
+        payload["script"] = [
+            {"speaker": beat.speaker, "text": beat.text, "choice": beat.choice}
+            for beat in script
+        ]
     if nodes:
         payload["start"] = start or nodes[0].id
         payload["nodes"] = [
             {
                 "id": node.id,
                 "text": node.text,
+                "speaker": normalize_speaker(node.speaker),
                 "next": node.next_id,
                 "choices": [{"text": choice.text, "next": choice.next_id} for choice in node.choices],
             }
@@ -251,9 +356,16 @@ class WorldData:
         return item.spoken_lines() if item is not None else []
 
     def set_dialogue(self, map_name: str, placement_uid: int, lines: list[str]) -> None:
-        cleaned = [line.strip() for line in lines if line.strip()]
-        start, nodes = nodes_from_lines(cleaned)
-        self.set_dialogue_graph(map_name, placement_uid, start, nodes)
+        self.set_dialogue_script(
+            map_name,
+            placement_uid,
+            [DialogueBeat(SPEAKER_NPC, line) for line in lines],
+        )
+
+    def set_dialogue_script(self, map_name: str, placement_uid: int, beats: list[DialogueBeat]) -> None:
+        script = clean_script(beats)
+        start, nodes = nodes_from_script(script)
+        self.set_dialogue_graph(map_name, placement_uid, start, nodes, script=script)
 
     def set_dialogue_graph(
         self,
@@ -261,6 +373,7 @@ class WorldData:
         placement_uid: int,
         start: str,
         nodes: list[DialogueNode],
+        script: list[DialogueBeat] | None = None,
     ) -> None:
         cleaned_nodes: list[DialogueNode] = []
         seen: set[str] = set()
@@ -281,6 +394,7 @@ class WorldData:
                     text=text,
                     next_id="" if choices else node.next_id.strip(),
                     choices=choices,
+                    speaker=normalize_speaker(node.speaker),
                 )
             )
         self.dialogues = [
@@ -299,6 +413,7 @@ class WorldData:
                 lines=[node.text for node in cleaned_nodes],
                 start=start_id,
                 nodes=cleaned_nodes,
+                script=list(script) if script is not None else script_from_nodes(cleaned_nodes),
             )
         )
 

@@ -10,7 +10,15 @@ from direction_sprite.config import AppConfig
 from direction_sprite.library import list_characters
 from direction_sprite.ui.game_view import GameWindow, _bake_map, render_map_overview
 from direction_sprite.ui.main_window import MainWindow
-from direction_sprite.world import DialogueChoice, DialogueNode, MapTransfer, WorldData
+from direction_sprite.world import (
+    SPEAKER_HERO,
+    SPEAKER_NPC,
+    DialogueBeat,
+    DialogueChoice,
+    DialogueNode,
+    MapTransfer,
+    WorldData,
+)
 from direction_sprite.world_library import delete_world, list_worlds, load_world, save_world
 from direction_sprite.worldmap import list_maps, load_map
 
@@ -107,6 +115,41 @@ def main() -> int:
         window._canvas._advance_talk()
         assert window._canvas._talk is not None
         assert window._canvas._talk.line() == "오른쪽이야."
+        window._canvas._advance_talk()
+        assert window._canvas._talk is None
+        world.set_dialogue_script(
+            maps[0],
+            game_map.npc_placements[0].uid,
+            [
+                DialogueBeat(SPEAKER_NPC, "안녕"),
+                DialogueBeat(SPEAKER_HERO, "응"),
+                DialogueBeat(SPEAKER_NPC, "어디로 갈까?"),
+                DialogueBeat(SPEAKER_HERO, "왼쪽", choice=True),
+                DialogueBeat(SPEAKER_HERO, "오른쪽", choice=True),
+                DialogueBeat(SPEAKER_NPC, "알겠어"),
+            ],
+        )
+        save_world(world)
+        loaded = load_world("__smoke_world__")
+        window.close()
+        window = GameWindow(loaded, world_name="__smoke_world__")
+        window._canvas._position.setX((placed.x + 0.5) * size)
+        window._canvas._position.setY((placed.y + 1.4) * size)
+        window._canvas._interact()
+        assert window._canvas._talk is not None
+        assert window._canvas._talk.line() == "안녕"
+        assert window._canvas._talk.speaker() == SPEAKER_NPC
+        window._canvas._advance_talk()
+        assert window._canvas._talk.line() == "응"
+        assert window._canvas._talk.speaker() == SPEAKER_HERO
+        window._canvas._advance_talk()
+        assert window._canvas._talk.line() == "어디로 갈까?"
+        assert [choice.text for choice in window._canvas._talk.choices()] == ["왼쪽", "오른쪽"]
+        window._canvas._talk.choice_index = 1
+        window._canvas._advance_talk()
+        assert window._canvas._talk.line() == "오른쪽"
+        window._canvas._advance_talk()
+        assert window._canvas._talk.line() == "알겠어"
         window._canvas._advance_talk()
         assert window._canvas._talk is None
     window.close()
