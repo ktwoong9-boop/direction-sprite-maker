@@ -14,6 +14,7 @@ from direction_sprite.world import (
     SPEAKER_HERO,
     SPEAKER_NPC,
     DialogueBeat,
+    DialogueBranch,
     DialogueChoice,
     DialogueNode,
     MapTransfer,
@@ -145,11 +146,37 @@ def main() -> int:
         window._canvas._advance_talk()
         assert window._canvas._talk.line() == "어디로 갈까?"
         assert [choice.text for choice in window._canvas._talk.choices()] == ["왼쪽", "오른쪽"]
+        window._canvas._talk = None
+        world.set_dialogue_script(
+            maps[0],
+            game_map.npc_placements[0].uid,
+            [
+                DialogueBeat(
+                    SPEAKER_NPC,
+                    "어디로 갈까?",
+                    branches=[
+                        DialogueBranch("왼쪽", [DialogueBeat(SPEAKER_NPC, "왼쪽 길로 가자.")]),
+                        DialogueBranch("오른쪽", [DialogueBeat(SPEAKER_NPC, "오른쪽 길로 가자.")]),
+                    ],
+                )
+            ],
+        )
+        save_world(world)
+        loaded = load_world("__smoke_world__")
+        window.close()
+        window = GameWindow(loaded, world_name="__smoke_world__")
+        window._canvas._position.setX((placed.x + 0.5) * size)
+        window._canvas._position.setY((placed.y + 1.4) * size)
+        window._canvas._interact()
+        assert [choice.text for choice in window._canvas._talk.choices()] == ["왼쪽", "오른쪽"]
+        window._canvas._talk.choice_index = 0
+        window._canvas._advance_talk()
+        assert window._canvas._talk.line() == "왼쪽 길로 가자."
+        window._canvas._talk = None
+        window._canvas._interact()
         window._canvas._talk.choice_index = 1
         window._canvas._advance_talk()
-        assert window._canvas._talk.line() == "오른쪽"
-        window._canvas._advance_talk()
-        assert window._canvas._talk.line() == "알겠어"
+        assert window._canvas._talk.line() == "오른쪽 길로 가자."
         window._canvas._advance_talk()
         assert window._canvas._talk is None
     window.close()

@@ -66,12 +66,21 @@ def normalize_speaker(value: str) -> str:
 
 
 @dataclass
+class DialogueBranch:
+    """One protagonist answer and the dialogue that follows it."""
+
+    text: str
+    beats: list["DialogueBeat"] = field(default_factory=list)
+
+
+@dataclass
 class DialogueBeat:
     """One authored line in conversation order."""
 
     speaker: str
     text: str
     choice: bool = False
+    branches: list[DialogueBranch] = field(default_factory=list)
 
 
 @dataclass
@@ -116,66 +125,183 @@ def nodes_from_lines(lines: list[str]) -> tuple[str, list[DialogueNode]]:
     return nodes_from_script([DialogueBeat(SPEAKER_NPC, line) for line in lines])
 
 
+def _clone_beats(beats: list[DialogueBeat]) -> list[DialogueBeat]:
+    return [
+        DialogueBeat(
+            speaker=beat.speaker,
+            text=beat.text,
+            choice=beat.choice,
+            branches=[
+                DialogueBranch(text=branch.text, beats=_clone_beats(branch.beats))
+                for branch in beat.branches
+            ],
+        )
+        for beat in beats
+    ]
+
+
 def clean_script(beats: list[DialogueBeat]) -> list[DialogueBeat]:
-    cleaned: list[DialogueBeat] = []
+    """Normalize speakers and turn old consecutive choice flags into branches."""
+    prepared: list[DialogueBeat] = []
     for beat in beats:
         text = beat.text.strip()
-        if not text:
+        if not text and not beat.branches:
             continue
         speaker = normalize_speaker(beat.speaker)
-        cleaned.append(
+        branches = []
+        for branch in beat.branches:
+            branch_text = branch.text.strip()
+            if not branch_text:
+                continue
+            branches.append(DialogueBranch(text=branch_text, beats=clean_script(branch.beats)))
+        prepared.append(
             DialogueBeat(
                 speaker=speaker,
                 text=text,
                 choice=bool(beat.choice) and speaker == SPEAKER_HERO,
+                branches=branches,
             )
         )
+    cleaned: list[DialogueBeat] = []
+    index = 0
+    while index < len(prepared):
+        beat = prepared[index]
+        next_index = index + 1
+        flagged: list[DialogueBeat] = []
+        while next_index < len(prepared) and prepared[next_index].choice and not prepared[next_index].branches:
+            flagged.append(prepared[next_index])
+            next_index += 1
+        if flagged and not beat.branches:
+            tail = clean_script(prepared[next_index:])
+            beat.branches = [
+                DialogueBranch(
+                    text=choice.text,
+                    beats=[DialogueBeat(SPEAKER_HERO, choice.text)] + _clone_beats(tail),
+                )
+                for choice in flagged
+            ]
+            cleaned.append(beat)
+            return cleaned
+        cleaned.append(beat)
+        index += 1
     return cleaned
 
 
 def nodes_from_script(beats: list[DialogueBeat]) -> tuple[str, list[DialogueNode]]:
-    """Compile an ordered script into playable nodes.
-
-    Consecutive protagonist lines marked as choices become answers on the
-    previous spoken line, then play continues after that choice block.
-    """
+    """Compile an ordered script, including per-answer branches, into playable nodes."""
     cleaned = clean_script(beats)
-    nodes = [
-        DialogueNode(id=f"n{index + 1}", text=beat.text, speaker=beat.speaker)
-        for index, beat in enumerate(cleaned)
-    ]
-    index = 0
-    while index < len(nodes):
-        next_index = index + 1
-        choice_indexes: list[int] = []
-        while next_index < len(cleaned) and cleaned[next_index].choice:
-            choice_indexes.append(next_index)
-            next_index += 1
-        if choice_indexes:
-            after_id = nodes[next_index].id if next_index < len(nodes) else ""
-            nodes[index].choices = [
-                DialogueChoice(text=cleaned[choice_index].text, next_id=nodes[choice_index].id)
-                for choice_index in choice_indexes
-            ]
-            nodes[index].next_id = ""
-            for choice_index in choice_indexes:
-                nodes[choice_index].next_id = after_id
-            index = next_index
-            continue
-        nodes[index].next_id = nodes[index + 1].id if index + 1 < len(nodes) else ""
-        index += 1
-    start = nodes[0].id if nodes else ""
+    nodes: list[DialogueNode] = []
+    counter = 0
+
+    def compile_list(items: list[DialogueBeat]) -> str:
+        nonlocal counter
+        start = ""
+        previous: DialogueNode | None = None
+        for beat in items:
+            counter += 1
+            node = DialogueNode(id=f"n{counter}", text=beat.text, speaker=beat.speaker)
+            nodes.append(node)
+            if not start:
+                start = node.id
+            if previous is not None and not previous.choices:
+                previous.next_id = node.id
+            if beat.branches:
+                node.next_id = ""
+                for branch in beat.branches:
+                    next_id = compile_list(branch.beats) if branch.beats else ""
+                    node.choices.append(DialogueChoice(text=branch.text, next_id=next_id))
+            previous = node
+        return start
+
+    start = compile_list(cleaned)
     return start, nodes
 
 
 def script_from_nodes(nodes: list[DialogueNode]) -> list[DialogueBeat]:
+    lookup = {node.id: node for node in nodes}
     beats: list[DialogueBeat] = []
     for node in nodes:
-        beats.append(DialogueBeat(speaker=normalize_speaker(node.speaker), text=node.text, choice=False))
+        branches = []
         for choice in node.choices:
-            if choice.text.strip():
-                beats.append(DialogueBeat(speaker=SPEAKER_HERO, text=choice.text.strip(), choice=True))
+            if not choice.text.strip():
+                continue
+            follow: list[DialogueBeat] = []
+            next_id = choice.next_id
+            seen: set[str] = set()
+            while next_id and next_id in lookup and next_id not in seen:
+                seen.add(next_id)
+                child = lookup[next_id]
+                follow.append(
+                    DialogueBeat(
+                        speaker=normalize_speaker(child.speaker),
+                        text=child.text,
+                        branches=[],
+                    )
+                )
+                if child.choices:
+                    break
+                next_id = child.next_id
+            branches.append(DialogueBranch(text=choice.text.strip(), beats=follow))
+        beats.append(
+            DialogueBeat(
+                speaker=normalize_speaker(node.speaker),
+                text=node.text,
+                choice=False,
+                branches=branches,
+            )
+        )
+        if node.choices:
+            break
     return beats
+
+
+def beat_to_json(beat: DialogueBeat) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "speaker": normalize_speaker(beat.speaker),
+        "text": beat.text,
+        "choice": bool(beat.choice),
+    }
+    if beat.branches:
+        payload["branches"] = [
+            {"text": branch.text, "beats": [beat_to_json(child) for child in branch.beats]}
+            for branch in beat.branches
+        ]
+    return payload
+
+
+def beat_from_json(raw: dict) -> DialogueBeat | None:
+    text = str(raw.get("text") or "").strip()
+    branches: list[DialogueBranch] = []
+    for item in raw.get("branches") or []:
+        if not isinstance(item, dict):
+            continue
+        branch_text = str(item.get("text") or "").strip()
+        if not branch_text:
+            continue
+        child_beats = []
+        for child in item.get("beats") or []:
+            if isinstance(child, dict):
+                parsed = beat_from_json(child)
+                if parsed is not None:
+                    child_beats.append(parsed)
+        branches.append(DialogueBranch(text=branch_text, beats=child_beats))
+    if not text and not branches:
+        return None
+    return DialogueBeat(
+        speaker=normalize_speaker(str(raw.get("speaker") or SPEAKER_NPC)),
+        text=text,
+        choice=bool(raw.get("choice")),
+        branches=branches,
+    )
+
+
+def script_line_count(beats: list[DialogueBeat]) -> int:
+    total = 0
+    for beat in beats:
+        total += 1
+        for branch in beat.branches:
+            total += script_line_count(branch.beats)
+    return total
 
 
 def dialogue_from_json(item: dict) -> NpcDialogue:
@@ -208,16 +334,9 @@ def dialogue_from_json(item: dict) -> NpcDialogue:
     for raw in item.get("script") or []:
         if not isinstance(raw, dict):
             continue
-        text = str(raw.get("text") or "").strip()
-        if not text:
-            continue
-        script.append(
-            DialogueBeat(
-                speaker=normalize_speaker(str(raw.get("speaker") or SPEAKER_NPC)),
-                text=text,
-                choice=bool(raw.get("choice")),
-            )
-        )
+        parsed = beat_from_json(raw)
+        if parsed is not None:
+            script.append(parsed)
     start = str(item.get("start") or "").strip()
     if script:
         start, nodes = nodes_from_script(script)
@@ -252,10 +371,7 @@ def dialogue_to_json(item: NpcDialogue) -> dict[str, object]:
     }
     script = list(item.script) or script_from_nodes(nodes)
     if script:
-        payload["script"] = [
-            {"speaker": beat.speaker, "text": beat.text, "choice": beat.choice}
-            for beat in script
-        ]
+        payload["script"] = [beat_to_json(beat) for beat in script]
     if nodes:
         payload["start"] = start or nodes[0].id
         payload["nodes"] = [

@@ -8,7 +8,6 @@ from pathlib import Path
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPixmap
 from PyQt6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -34,9 +33,12 @@ from direction_sprite.world import (
     SPEAKER_HERO,
     SPEAKER_NPC,
     DialogueBeat,
+    DialogueBranch,
     MapTransfer,
     WorldData,
+    _clone_beats,
     opposite_facing,
+    script_line_count,
 )
 from direction_sprite.world_library import (
     copy_music_into_world,
@@ -150,6 +152,8 @@ class WorldPanel(QWidget):
         self._game_window: GameWindow | None = None
         self._dialogue_beats: list[DialogueBeat] = []
         self._dialogue_index = -1
+        self._branch_path: list[tuple[int, int]] = []
+        self._branch_index = -1
         self._loading_dialogue = False
         self._build()
         self.reload_lists()
@@ -216,12 +220,13 @@ class WorldPanel(QWidget):
         dialogue_box = QGroupBox("출발 맵 NPC 대화")
         dialogue_layout = QVBoxLayout(dialogue_box)
         self.npc_list = QListWidget()
-        self.npc_list.setFixedHeight(88)
+        self.npc_list.setFixedHeight(72)
         self.npc_list.currentRowChanged.connect(self._on_npc_selected)
         dialogue_layout.addWidget(self.npc_list)
-        dialogue_layout.addWidget(QLabel("대화 순서"))
+        self.dialogue_path_label = QLabel("대화 순서")
+        dialogue_layout.addWidget(self.dialogue_path_label)
         self.script_list = QListWidget()
-        self.script_list.setFixedHeight(120)
+        self.script_list.setFixedHeight(88)
         self.script_list.currentRowChanged.connect(self._on_beat_selected)
         dialogue_layout.addWidget(self.script_list)
         speaker_row = QHBoxLayout()
@@ -232,9 +237,6 @@ class WorldPanel(QWidget):
         self.speaker_combo.currentIndexChanged.connect(self._on_speaker_changed)
         speaker_row.addWidget(self.speaker_combo, 1)
         dialogue_layout.addLayout(speaker_row)
-        self.choice_check = QCheckBox("이 주인공 대사를 답변 선택지로 보여 주기")
-        self.choice_check.toggled.connect(self._commit_current_beat)
-        dialogue_layout.addWidget(self.choice_check)
         self.beat_text = QPlainTextEdit()
         self.beat_text.setPlaceholderText("대사를 적으세요")
         self.beat_text.setFixedHeight(64)
@@ -256,6 +258,29 @@ class WorldPanel(QWidget):
         move_row.addWidget(self.beat_down_button)
         move_row.addWidget(self.remove_beat_button)
         dialogue_layout.addLayout(move_row)
+        dialogue_layout.addWidget(QLabel("이 대사 다음 답변 (여러 개 가능)"))
+        self.branch_list = QListWidget()
+        self.branch_list.setFixedHeight(72)
+        self.branch_list.currentRowChanged.connect(self._on_branch_selected)
+        dialogue_layout.addWidget(self.branch_list)
+        self.branch_text = QLineEdit()
+        self.branch_text.setPlaceholderText("주인공 답변")
+        self.branch_text.editingFinished.connect(self._commit_current_branch)
+        dialogue_layout.addWidget(self.branch_text)
+        branch_buttons = QHBoxLayout()
+        self.add_branch_button = QPushButton("답변 추가")
+        self.add_branch_button.clicked.connect(self._add_dialogue_branch)
+        self.open_branch_button = QPushButton("이 답의 대화 열기")
+        self.open_branch_button.clicked.connect(self._open_dialogue_branch)
+        self.remove_branch_button = QPushButton("답변 삭제")
+        self.remove_branch_button.clicked.connect(self._remove_dialogue_branch)
+        branch_buttons.addWidget(self.add_branch_button)
+        branch_buttons.addWidget(self.open_branch_button)
+        branch_buttons.addWidget(self.remove_branch_button)
+        dialogue_layout.addLayout(branch_buttons)
+        self.back_branch_button = QPushButton("이전 대화로")
+        self.back_branch_button.clicked.connect(self._close_dialogue_branch)
+        dialogue_layout.addWidget(self.back_branch_button)
         self.save_dialogue_button = QPushButton("대사 저장")
         self.save_dialogue_button.clicked.connect(self._save_dialogue)
         dialogue_layout.addWidget(self.save_dialogue_button)
@@ -820,11 +845,11 @@ class WorldPanel(QWidget):
             source = entry.script or [
                 DialogueBeat(speaker=SPEAKER_NPC, text=line) for line in entry.spoken_lines()
             ]
-            self._dialogue_beats = [
-                DialogueBeat(speaker=beat.speaker, text=beat.text, choice=beat.choice) for beat in source
-            ]
+            self._dialogue_beats = _clone_beats(source)
         if not self._dialogue_beats:
             self._dialogue_beats = [DialogueBeat(speaker=SPEAKER_NPC, text="")]
+        self._branch_path = []
+        self._branch_index = -1
         self._dialogue_index = 0
         self._refresh_script_list()
         self._loading_dialogue = False
@@ -834,112 +859,248 @@ class WorldPanel(QWidget):
         self._loading_dialogue = True
         self._dialogue_beats = []
         self._dialogue_index = -1
+        self._branch_path = []
+        self._branch_index = -1
         self.script_list.clear()
+        self.branch_list.clear()
         self.beat_text.clear()
+        self.branch_text.clear()
         self.speaker_combo.setCurrentIndex(0)
-        self.choice_check.setChecked(False)
-        self.choice_check.setEnabled(False)
+        self.dialogue_path_label.setText("대화 순서")
         self._loading_dialogue = False
 
     def _speaker_label(self, speaker: str) -> str:
         return "주인공" if speaker == SPEAKER_HERO else "NPC"
 
+    def _active_beats(self) -> list[DialogueBeat]:
+        beats = self._dialogue_beats
+        for beat_index, branch_index in self._branch_path:
+            if not (0 <= beat_index < len(beats)):
+                return []
+            branches = beats[beat_index].branches
+            if not (0 <= branch_index < len(branches)):
+                return []
+            beats = branches[branch_index].beats
+        return beats
+
+    def _current_beat(self) -> DialogueBeat | None:
+        beats = self._active_beats()
+        if 0 <= self._dialogue_index < len(beats):
+            return beats[self._dialogue_index]
+        return None
+
+    def _path_text(self) -> str:
+        if not self._branch_path:
+            return "대화 순서"
+        labels = ["본편"]
+        beats = self._dialogue_beats
+        for beat_index, branch_index in self._branch_path:
+            branch = beats[beat_index].branches[branch_index]
+            labels.append(f"답: {branch.text or '답변'}")
+            beats = branch.beats
+        return " > ".join(labels)
+
     def _refresh_script_list(self) -> None:
         current = self._dialogue_index
+        beats = self._active_beats()
+        self.dialogue_path_label.setText(self._path_text())
+        self.back_branch_button.setEnabled(bool(self._branch_path))
         self.script_list.blockSignals(True)
         self.script_list.clear()
-        for index, beat in enumerate(self._dialogue_beats):
+        for index, beat in enumerate(beats):
             preview = beat.text.strip() or "(빈 대사)"
-            mark = "선택 · " if beat.choice else ""
-            self.script_list.addItem(f"{index + 1}. {mark}{self._speaker_label(beat.speaker)}  {preview[:22]}")
-        if 0 <= current < len(self._dialogue_beats):
+            mark = f" · 답 {len(beat.branches)}개" if beat.branches else ""
+            self.script_list.addItem(f"{index + 1}. {self._speaker_label(beat.speaker)}  {preview[:18]}{mark}")
+        if 0 <= current < len(beats):
             self.script_list.setCurrentRow(current)
         self.script_list.blockSignals(False)
+        self._refresh_branch_list()
+
+    def _refresh_branch_list(self) -> None:
+        beat = self._current_beat()
+        current = self._branch_index
+        self.branch_list.blockSignals(True)
+        self.branch_list.clear()
+        if beat is not None:
+            for index, branch in enumerate(beat.branches):
+                preview = branch.text.strip() or "(빈 답변)"
+                self.branch_list.addItem(f"{index + 1}. {preview[:24]}")
+        if beat is not None and 0 <= current < len(beat.branches):
+            self.branch_list.setCurrentRow(current)
+        elif beat is not None and beat.branches:
+            self._branch_index = 0
+            self.branch_list.setCurrentRow(0)
+        else:
+            self._branch_index = -1
+        self.branch_list.blockSignals(False)
+        self._load_current_branch()
 
     def _load_current_beat(self) -> None:
         self._loading_dialogue = True
-        if 0 <= self._dialogue_index < len(self._dialogue_beats):
-            beat = self._dialogue_beats[self._dialogue_index]
+        beat = self._current_beat()
+        if beat is not None:
             self.speaker_combo.setCurrentIndex(1 if beat.speaker == SPEAKER_HERO else 0)
-            self.choice_check.setEnabled(beat.speaker == SPEAKER_HERO)
-            self.choice_check.setChecked(beat.choice and beat.speaker == SPEAKER_HERO)
             self.beat_text.setPlainText(beat.text)
         else:
             self.speaker_combo.setCurrentIndex(0)
-            self.choice_check.setEnabled(False)
-            self.choice_check.setChecked(False)
             self.beat_text.clear()
         self._loading_dialogue = False
+        self._refresh_branch_list()
+
+    def _load_current_branch(self) -> None:
+        beat = self._current_beat()
+        self.branch_text.blockSignals(True)
+        if beat is not None and 0 <= self._branch_index < len(beat.branches):
+            self.branch_text.setText(beat.branches[self._branch_index].text)
+        else:
+            self.branch_text.clear()
+        self.branch_text.blockSignals(False)
 
     def _on_beat_selected(self, row: int) -> None:
         if self._loading_dialogue:
             return
         self._commit_current_beat()
+        self._commit_current_branch()
         self._dialogue_index = row
+        self._branch_index = -1
         self._load_current_beat()
 
     def _on_speaker_changed(self, *_args) -> None:
         if self._loading_dialogue:
             return
-        hero = str(self.speaker_combo.currentData() or "") == SPEAKER_HERO
-        self.choice_check.setEnabled(hero)
-        if not hero:
-            self.choice_check.setChecked(False)
         self._commit_current_beat()
 
     def _commit_current_beat(self, *_args) -> None:
         if self._loading_dialogue:
             return
-        if not (0 <= self._dialogue_index < len(self._dialogue_beats)):
+        beats = self._active_beats()
+        if not (0 <= self._dialogue_index < len(beats)):
             return
-        speaker = str(self.speaker_combo.currentData() or SPEAKER_NPC)
-        self._dialogue_beats[self._dialogue_index] = DialogueBeat(
-            speaker=speaker,
-            text=self.beat_text.toPlainText().strip(),
-            choice=self.choice_check.isChecked() and speaker == SPEAKER_HERO,
-        )
+        beat = beats[self._dialogue_index]
+        beat.speaker = str(self.speaker_combo.currentData() or SPEAKER_NPC)
+        beat.text = self.beat_text.toPlainText().strip()
+        beat.choice = False
         self._refresh_script_list()
+
+    def _on_branch_selected(self, row: int) -> None:
+        if self._loading_dialogue:
+            return
+        self._commit_current_branch()
+        self._branch_index = row
+        self._load_current_branch()
+
+    def _commit_current_branch(self, *_args) -> None:
+        if self._loading_dialogue:
+            return
+        beat = self._current_beat()
+        if beat is None or not (0 <= self._branch_index < len(beat.branches)):
+            return
+        text = self.branch_text.text().strip()
+        if text:
+            beat.branches[self._branch_index].text = text
+        self._refresh_branch_list()
 
     def _add_dialogue_beat(self) -> None:
         if self.npc_list.currentItem() is None:
             QMessageBox.information(self, "월드", "NPC를 먼저 고르세요.")
             return
         self._commit_current_beat()
-        if self._dialogue_beats and not self._dialogue_beats[-1].text.strip() and self._dialogue_index == len(self._dialogue_beats) - 1:
+        beats = self._active_beats()
+        if beats and not beats[-1].text.strip() and self._dialogue_index == len(beats) - 1:
             self.beat_text.setFocus()
             return
-        last_speaker = self._dialogue_beats[-1].speaker if self._dialogue_beats else SPEAKER_HERO
+        last_speaker = beats[-1].speaker if beats else SPEAKER_HERO
         next_speaker = SPEAKER_NPC if last_speaker == SPEAKER_HERO else SPEAKER_HERO
-        if not self._dialogue_beats:
+        if not beats:
             next_speaker = SPEAKER_NPC
-        self._dialogue_beats.append(DialogueBeat(speaker=next_speaker, text=""))
-        self._dialogue_index = len(self._dialogue_beats) - 1
+        beats.append(DialogueBeat(speaker=next_speaker, text=""))
+        self._dialogue_index = len(beats) - 1
+        self._branch_index = -1
         self._refresh_script_list()
         self._load_current_beat()
         self.beat_text.setFocus()
 
     def _remove_dialogue_beat(self) -> None:
-        if not (0 <= self._dialogue_index < len(self._dialogue_beats)):
+        beats = self._active_beats()
+        if not (0 <= self._dialogue_index < len(beats)):
             return
-        del self._dialogue_beats[self._dialogue_index]
-        if self._dialogue_index >= len(self._dialogue_beats):
-            self._dialogue_index = len(self._dialogue_beats) - 1
+        del beats[self._dialogue_index]
+        if self._dialogue_index >= len(beats):
+            self._dialogue_index = len(beats) - 1
         self._refresh_script_list()
         self._load_current_beat()
 
     def _move_dialogue_beat(self, delta: int) -> None:
+        beats = self._active_beats()
         index = self._dialogue_index
         target = index + delta
-        if not (0 <= index < len(self._dialogue_beats) and 0 <= target < len(self._dialogue_beats)):
+        if not (0 <= index < len(beats) and 0 <= target < len(beats)):
             return
         self._commit_current_beat()
-        self._dialogue_beats[index], self._dialogue_beats[target] = (
-            self._dialogue_beats[target],
-            self._dialogue_beats[index],
-        )
+        beats[index], beats[target] = beats[target], beats[index]
         self._dialogue_index = target
         self._refresh_script_list()
         self._load_current_beat()
+
+    def _add_dialogue_branch(self) -> None:
+        self._commit_current_beat()
+        beat = self._current_beat()
+        if beat is None:
+            QMessageBox.information(self, "월드", "답변을 붙일 대사를 먼저 고르세요.")
+            return
+        if not beat.text.strip():
+            QMessageBox.information(self, "월드", "먼저 이 줄의 대사를 적으세요.")
+            return
+        beat.branches.append(DialogueBranch(text="새 답변", beats=[]))
+        self._branch_index = len(beat.branches) - 1
+        self._refresh_script_list()
+        self.branch_text.setFocus()
+        self.branch_text.selectAll()
+
+    def _remove_dialogue_branch(self) -> None:
+        beat = self._current_beat()
+        if beat is None or not (0 <= self._branch_index < len(beat.branches)):
+            return
+        del beat.branches[self._branch_index]
+        if self._branch_index >= len(beat.branches):
+            self._branch_index = len(beat.branches) - 1
+        self._refresh_script_list()
+
+    def _open_dialogue_branch(self) -> None:
+        self._commit_current_beat()
+        self._commit_current_branch()
+        beat = self._current_beat()
+        if beat is None or not (0 <= self._branch_index < len(beat.branches)):
+            QMessageBox.information(self, "월드", "열어 볼 답변을 먼저 고르세요.")
+            return
+        self._branch_path.append((self._dialogue_index, self._branch_index))
+        branch_beats = self._active_beats()
+        if not branch_beats:
+            branch_beats.append(DialogueBeat(speaker=SPEAKER_NPC, text=""))
+        self._dialogue_index = 0
+        self._branch_index = -1
+        self._refresh_script_list()
+        self._load_current_beat()
+        self.beat_text.setFocus()
+
+    def _close_dialogue_branch(self) -> None:
+        if not self._branch_path:
+            return
+        self._commit_current_beat()
+        beat_index, branch_index = self._branch_path.pop()
+        self._dialogue_index = beat_index
+        self._branch_index = branch_index
+        self._refresh_script_list()
+        self._load_current_beat()
+
+    def _script_has_empty(self, beats: list[DialogueBeat]) -> bool:
+        for beat in beats:
+            if not beat.text.strip():
+                return True
+            for branch in beat.branches:
+                if not branch.text.strip() or self._script_has_empty(branch.beats):
+                    return True
+        return False
 
     def _save_dialogue(self) -> None:
         item = self.npc_list.currentItem()
@@ -947,13 +1108,14 @@ class WorldPanel(QWidget):
             QMessageBox.information(self, "월드", "NPC를 먼저 고르세요.")
             return
         self._commit_current_beat()
+        self._commit_current_branch()
         uid = int(item.data(Qt.ItemDataRole.UserRole) or 0)
-        if any(not beat.text.strip() for beat in self._dialogue_beats):
-            QMessageBox.information(self, "월드", "대사가 비어 있는 줄이 있습니다.")
+        if self._script_has_empty(self._dialogue_beats):
+            QMessageBox.information(self, "월드", "대사가 비어 있는 줄이나 답변이 있습니다.")
             return
         self._world.set_dialogue_script(self._from_map, uid, self._dialogue_beats)
         saved = self._world.dialogue_entry(self._from_map, uid)
-        saved_count = len(saved.script) if saved is not None else 0
+        saved_count = script_line_count(saved.script) if saved is not None else 0
         if self._world.name.strip():
             try:
                 save_world(self._world)
