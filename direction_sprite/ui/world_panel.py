@@ -60,6 +60,7 @@ class MapGridPreview(QWidget):
 
     cell_clicked = pyqtSignal(int, int)
     region_selected = pyqtSignal(int, int, int, int)
+    region_dragging = pyqtSignal(int, int, int, int)
 
     def __init__(self, *, empty_hint: str = "맵을 고르세요") -> None:
         super().__init__()
@@ -132,6 +133,7 @@ class MapGridPreview(QWidget):
             return
         self._drag_start = cell
         self._drag_rect = (cell[0], cell[1], cell[0], cell[1])
+        self.region_dragging.emit(cell[0], cell[1], cell[0], cell[1])
         self.update()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -141,6 +143,7 @@ class MapGridPreview(QWidget):
         if cell is None:
             return
         self._drag_rect = normalize_rect(self._drag_start[0], self._drag_start[1], cell[0], cell[1])
+        self.region_dragging.emit(*self._drag_rect)
         self.update()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
@@ -186,6 +189,13 @@ class MapGridPreview(QWidget):
                 (x1 - x0 + 1) * self._cell - 1,
                 (y1 - y0 + 1) * self._cell - 1,
             )
+            count = (x1 - x0 + 1) * (y1 - y0 + 1)
+            label = f"{count}칸"
+            badge = painter.fontMetrics().boundingRect(label).adjusted(-4, -2, 4, 2)
+            badge.moveTo(ox + x0 * self._cell + 2, oy + y0 * self._cell + 2)
+            painter.fillRect(badge, QColor(0, 0, 0, 180))
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
         painter.end()
 
 
@@ -322,6 +332,7 @@ class WorldPanel(QWidget):
         self.from_preview = MapGridPreview(empty_hint="출발 맵을 고르세요")
         self.from_preview.set_colors(marker=QColor(255, 180, 40, 130), select=QColor("#ffe08a"))
         self.from_preview.region_selected.connect(self._on_from_region)
+        self.from_preview.region_dragging.connect(self._on_from_drag)
         from_layout.addWidget(self.from_preview, 1)
         self.from_cell_label = QLabel("출발 구역: (없음)")
         from_layout.addWidget(self.from_cell_label)
@@ -335,6 +346,7 @@ class WorldPanel(QWidget):
         self.to_preview = MapGridPreview(empty_hint="도착 맵을 고르세요")
         self.to_preview.set_colors(marker=QColor(80, 200, 120, 130), select=QColor("#8cffb0"))
         self.to_preview.region_selected.connect(self._on_to_region)
+        self.to_preview.region_dragging.connect(self._on_to_drag)
         to_layout.addWidget(self.to_preview, 1)
         self.to_cell_label = QLabel("도착 구역: (없음)")
         to_layout.addWidget(self.to_cell_label)
@@ -659,11 +671,22 @@ class WorldPanel(QWidget):
         linked = self._world.linked_maps(self._from_map) if self._from_map else []
         self.linked_maps_label.setText(", ".join(linked) if linked else "(없음)")
 
+    def _region_count(self, rect: tuple[int, int, int, int]) -> int:
+        x0, y0, x1, y1 = rect
+        return (x1 - x0 + 1) * (y1 - y0 + 1)
+
     def _region_text(self, rect: tuple[int, int, int, int]) -> str:
         x0, y0, x1, y1 = rect
+        count = self._region_count(rect)
         if x0 == x1 and y0 == y1:
-            return f"({x0},{y0})"
-        return f"({x0},{y0})-({x1},{y1})"
+            return f"({x0},{y0}) · {count}칸"
+        return f"({x0},{y0})-({x1},{y1}) · {count}칸"
+
+    def _on_from_drag(self, x0: int, y0: int, x1: int, y1: int) -> None:
+        self.from_cell_label.setText(f"출발 구역: {self._region_text(normalize_rect(x0, y0, x1, y1))}")
+
+    def _on_to_drag(self, x0: int, y0: int, x1: int, y1: int) -> None:
+        self.to_cell_label.setText(f"도착 구역: {self._region_text(normalize_rect(x0, y0, x1, y1))}")
 
     def _on_from_region(self, x0: int, y0: int, x1: int, y1: int) -> None:
         self._from_region = normalize_rect(x0, y0, x1, y1)
