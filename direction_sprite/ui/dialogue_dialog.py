@@ -127,7 +127,7 @@ class DialogueFlowView(QGraphicsView):
 
 def _measure_beats(beats: list[DialogueBeat]) -> tuple[float, float]:
     if not beats:
-        return NODE_W, NODE_H
+        return NODE_W, 0.0
     width = NODE_W
     height = 0.0
     for index, beat in enumerate(beats):
@@ -147,9 +147,10 @@ def _measure_branches(branches: list[DialogueBranch]) -> tuple[float, float]:
     widths: list[float] = []
     height = 0.0
     for branch in branches:
-        child_w, child_h = _measure_beats(branch.beats) if branch.beats else (NODE_W, NODE_H)
+        child_w, child_h = _measure_beats(branch.beats) if branch.beats else (NODE_W, 0.0)
         widths.append(max(NODE_W, child_w))
-        height = max(height, ANSWER_H + V_GAP + child_h)
+        extra = V_GAP + child_h if branch.beats else 0.0
+        height = max(height, ANSWER_H + extra)
     return sum(widths) + H_GAP * (len(widths) - 1), height
 
 
@@ -168,10 +169,7 @@ def _place_beats(
     selected: tuple,
 ) -> float:
     if not beats:
-        node = _FlowNode(prefix + ("empty",), "대화 없음", "여기를 고른 뒤 대사를 추가하세요", QColor("#334155"), selected == prefix + ("empty",), NODE_W, NODE_H)
-        node.setPos(center_x - NODE_W / 2, top)
-        scene.addItem(node)
-        return top + NODE_H
+        return top
     y = top
     previous_bottom = None
     branch_ends: list[tuple[float, float]] = []
@@ -229,8 +227,9 @@ def _place_branches(
         return bottom, [(center_x, bottom)]
     columns: list[tuple[float, float]] = []
     for branch in branches:
-        child_w, child_h = _measure_beats(branch.beats) if branch.beats else (NODE_W, NODE_H)
-        columns.append((max(NODE_W, child_w), ANSWER_H + V_GAP + child_h))
+        child_w, child_h = _measure_beats(branch.beats) if branch.beats else (NODE_W, 0.0)
+        extra = V_GAP + child_h if branch.beats else 0.0
+        columns.append((max(NODE_W, child_w), ANSWER_H + extra))
     total = sum(width for width, _height in columns) + H_GAP * (len(columns) - 1)
     left = center_x - total / 2
     bar_y = top + V_GAP / 2
@@ -259,17 +258,19 @@ def _place_branches(
         )
         answer.setPos(col_center - NODE_W / 2, top + V_GAP)
         scene.addItem(answer)
-        child_top = top + V_GAP + ANSWER_H
-        _line(scene, col_center, top + V_GAP + ANSWER_H, col_center, child_top + V_GAP)
-        child_bottom = _place_beats(
-            scene,
-            branch.beats,
-            ref,
-            col_center - columns[index][0] / 2,
-            child_top + V_GAP,
-            col_center,
-            selected,
-        )
+        answer_bottom = top + V_GAP + ANSWER_H
+        child_bottom = answer_bottom
+        if branch.beats:
+            _line(scene, col_center, answer_bottom, col_center, answer_bottom + V_GAP)
+            child_bottom = _place_beats(
+                scene,
+                branch.beats,
+                ref,
+                col_center - columns[index][0] / 2,
+                answer_bottom + V_GAP,
+                col_center,
+                selected,
+            )
         bottom = max(bottom, child_bottom)
         ends.append((col_center, child_bottom))
     return bottom, ends
@@ -303,7 +304,7 @@ class DialogueEditorDialog(QDialog):
         self._dirty = False
 
         root = QVBoxLayout(self)
-        hint = QLabel("칸을 누르면 오른쪽에서 고칩니다. 답변 칸 아래로 그 답 다음 대화가 이어집니다.")
+        hint = QLabel("칸을 누르면 오른쪽에서 고칩니다. 선택한 대화나 답변 바로 아래에 NPC 또는 주인공 대화를 붙이고, 주인공 대화는 다시 분기할 수 있습니다.")
         hint.setWordWrap(True)
         root.addWidget(hint)
 
@@ -333,12 +334,16 @@ class DialogueEditorDialog(QDialog):
         self.text_edit.setPlaceholderText("대사를 적으세요")
         self.text_edit.textChanged.connect(self._commit_text)
         side_layout.addWidget(self.text_edit, 1)
-        self.add_line_button = QPushButton("이어서 대사 추가")
-        self.add_line_button.clicked.connect(self._add_line)
-        self.add_choice_button = QPushButton("답변 선택 추가")
-        self.add_choice_button.clicked.connect(self._add_choice)
+        self.add_npc_button = QPushButton("아래에 NPC 대화 추가")
+        self.add_npc_button.clicked.connect(lambda: self._add_line(SPEAKER_NPC))
+        self.add_hero_button = QPushButton("아래에 주인공 대화 추가")
+        self.add_hero_button.clicked.connect(lambda: self._add_line(SPEAKER_HERO))
+        self.add_choice_button = QPushButton("이 주인공 대화에서 분기")
+        self.add_choice_button.clicked.connect(self._branch_selected_hero)
         self.add_answer_button = QPushButton("답변 추가")
         self.add_answer_button.clicked.connect(self._add_answer)
+        self.add_shared_button = QPushButton("분기 뒤 공통 대화 추가")
+        self.add_shared_button.clicked.connect(self._add_shared_line)
         self.move_up_button = QPushButton("위로")
         self.move_up_button.clicked.connect(lambda: self._move_beat(-1))
         self.move_down_button = QPushButton("아래로")
@@ -346,9 +351,11 @@ class DialogueEditorDialog(QDialog):
         self.delete_button = QPushButton("선택한 칸 삭제")
         self.delete_button.clicked.connect(self._delete_selected)
         for button in (
-            self.add_line_button,
+            self.add_npc_button,
+            self.add_hero_button,
             self.add_choice_button,
             self.add_answer_button,
+            self.add_shared_button,
             self.move_up_button,
             self.move_down_button,
             self.delete_button,
@@ -390,6 +397,9 @@ class DialogueEditorDialog(QDialog):
         beat = self._selected_beat()
         answer = self._selected_answer()
         self.path_label.setText(self._path_text())
+        can_add = beat is not None or answer is not None
+        self.add_npc_button.setEnabled(can_add)
+        self.add_hero_button.setEnabled(can_add)
         if answer is not None:
             self.speaker_combo.setEnabled(False)
             self.hero_mode_combo.setEnabled(False)
@@ -398,7 +408,9 @@ class DialogueEditorDialog(QDialog):
             self.text_edit.setPlainText(answer.text)
             self.move_up_button.setEnabled(False)
             self.move_down_button.setEnabled(False)
+            self.add_choice_button.setEnabled(False)
             self.add_answer_button.setEnabled(True)
+            self.add_shared_button.setEnabled(False)
             return
         if beat is None:
             self.speaker_combo.setEnabled(False)
@@ -407,7 +419,9 @@ class DialogueEditorDialog(QDialog):
             self.text_edit.clear()
             self.move_up_button.setEnabled(False)
             self.move_down_button.setEnabled(False)
-            self.add_answer_button.setEnabled(self._choice_for_answer_add() is not None)
+            self.add_choice_button.setEnabled(False)
+            self.add_answer_button.setEnabled(False)
+            self.add_shared_button.setEnabled(False)
             return
         self.speaker_combo.setEnabled(True)
         self.hero_mode_combo.setEnabled(beat.speaker == SPEAKER_HERO)
@@ -420,7 +434,9 @@ class DialogueEditorDialog(QDialog):
         self.text_edit.setPlainText(beat.text)
         self.move_up_button.setEnabled(True)
         self.move_down_button.setEnabled(True)
+        self.add_choice_button.setEnabled(beat.speaker == SPEAKER_HERO and not _is_choice(beat))
         self.add_answer_button.setEnabled(_is_choice(beat))
+        self.add_shared_button.setEnabled(_is_choice(beat))
 
     def _path_text(self) -> str:
         if not self._selected:
@@ -484,7 +500,7 @@ class DialogueEditorDialog(QDialog):
         beat = self._selected_beat()
         if beat is not None and _is_choice(beat):
             return beat
-        if self._selected and self._selected[-1][0] in {"answer", "empty-branch"}:
+        if self._selected and self._selected[-1][0] == "answer":
             parent = self._selected[:-1]
             _beats, parent_beat, _branch = self._walk(parent)
             if parent_beat is not None and _is_choice(parent_beat):
@@ -540,7 +556,7 @@ class DialogueEditorDialog(QDialog):
 
     def _insert_after_selection(self, beat: DialogueBeat) -> None:
         selected_beat = self._selected_beat()
-        if selected_beat is not None:
+        if selected_beat is not None and not _is_choice(selected_beat):
             owner = self._list_containing_beat(self._selected)
             index = self._selected[-1][1]
             owner.insert(index + 1, beat)
@@ -548,13 +564,14 @@ class DialogueEditorDialog(QDialog):
             return
         answer = self._selected_answer()
         if answer is not None:
-            answer.beats.append(beat)
-            self._selected = self._selected + (("beat", len(answer.beats) - 1),)
+            answer.beats.insert(0, beat)
+            self._selected = self._selected + (("beat", 0),)
             return
-        if self._selected and self._selected[-1] == ("empty",):
-            owner = self._owner_list_for_empty(self._selected)
-            owner.append(beat)
-            self._selected = self._selected[:-1] + (("beat", len(owner) - 1),)
+        if selected_beat is not None and _is_choice(selected_beat):
+            owner = self._list_containing_beat(self._selected)
+            index = self._selected[-1][1]
+            owner.insert(index + 1, beat)
+            self._selected = self._selected[:-1] + (("beat", index + 1),)
             return
         self._beats.append(beat)
         self._selected = (("beat", len(self._beats) - 1),)
@@ -577,30 +594,40 @@ class DialogueEditorDialog(QDialog):
             return branch.beats
         return self._beats
 
-    def _add_line(self) -> None:
-        owner = self._beats
-        selected = self._selected_beat()
-        if selected is not None:
-            owner = self._list_containing_beat(self._selected)
-        elif self._selected_answer() is not None:
-            owner = self._selected_answer().beats  # type: ignore[union-attr]
-        last = owner[-1].speaker if owner else SPEAKER_HERO
-        speaker = SPEAKER_NPC if last == SPEAKER_HERO else SPEAKER_HERO
-        if not owner:
-            speaker = SPEAKER_NPC
+    def _add_line(self, speaker: str) -> None:
+        if self._selected_beat() is None and self._selected_answer() is None:
+            QMessageBox.information(self, "대화", "대화를 붙일 칸을 먼저 고르세요.")
+            return
+        if self._selected_beat() is not None and _is_choice(self._selected_beat()):
+            QMessageBox.information(self, "대화", "답변 칸을 고른 뒤 그 답 바로 아래에 대화를 추가하세요.")
+            return
         self._insert_after_selection(DialogueBeat(speaker=speaker, text=""))
         self._dirty = True
         self._refresh()
         self.text_edit.setFocus()
 
-    def _add_choice(self) -> None:
-        beat = DialogueBeat(
-            speaker=SPEAKER_HERO,
-            text="",
-            choice=True,
-            branches=[DialogueBranch("답변 1"), DialogueBranch("답변 2")],
-        )
-        self._insert_after_selection(beat)
+    def _add_shared_line(self) -> None:
+        beat = self._selected_beat()
+        if beat is None or not _is_choice(beat):
+            QMessageBox.information(self, "대화", "공통 대화를 붙일 답변 선택 칸을 고르세요.")
+            return
+        owner = self._list_containing_beat(self._selected)
+        index = self._selected[-1][1]
+        owner.insert(index + 1, DialogueBeat(speaker=SPEAKER_NPC, text=""))
+        self._selected = self._selected[:-1] + (("beat", index + 1),)
+        self._dirty = True
+        self._refresh()
+        self.text_edit.setFocus()
+
+    def _branch_selected_hero(self) -> None:
+        beat = self._selected_beat()
+        if beat is None or beat.speaker != SPEAKER_HERO:
+            QMessageBox.information(self, "대화", "분기할 주인공 대화를 먼저 고르세요.")
+            return
+        beat.choice = True
+        if len(beat.branches) < 2:
+            while len(beat.branches) < 2:
+                beat.branches.append(DialogueBranch(text=f"답변 {len(beat.branches) + 1}"))
         self._dirty = True
         self._refresh()
 
