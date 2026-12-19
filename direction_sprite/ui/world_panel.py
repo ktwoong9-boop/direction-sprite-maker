@@ -36,7 +36,10 @@ from direction_sprite.world import (
     MapTransfer,
     WorldData,
     _clone_beats,
+    cells_in_rect,
+    normalize_rect,
     opposite_facing,
+    rect_of_cells,
     script_line_count,
 )
 from direction_sprite.world_library import (
@@ -56,6 +59,7 @@ class MapGridPreview(QWidget):
     """Clickable overview of one map for placing transfers."""
 
     cell_clicked = pyqtSignal(int, int)
+    region_selected = pyqtSignal(int, int, int, int)
 
     def __init__(self, *, empty_hint: str = "맵을 고르세요") -> None:
         super().__init__()
@@ -67,6 +71,9 @@ class MapGridPreview(QWidget):
         self._cell = 8
         self._markers: set[tuple[int, int]] = set()
         self._selected: tuple[int, int] | None = None
+        self._selected_rect: tuple[int, int, int, int] | None = None
+        self._drag_start: tuple[int, int] | None = None
+        self._drag_rect: tuple[int, int, int, int] | None = None
         self._marker_color = QColor(255, 180, 40, 130)
         self._select_color = QColor("#ffe08a")
 
@@ -86,6 +93,7 @@ class MapGridPreview(QWidget):
         self._game_map = game_map
         self._markers = set(markers or ())
         self._selected = selected
+        self._selected_rect = None if selected is None else (selected[0], selected[1], selected[0], selected[1])
         if game_map is None:
             self._pixmap = None
             self.update()
@@ -97,19 +105,56 @@ class MapGridPreview(QWidget):
 
     def select_cell(self, cell: tuple[int, int] | None) -> None:
         self._selected = cell
+        self._selected_rect = None if cell is None else (cell[0], cell[1], cell[0], cell[1])
         self.update()
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if self._game_map is None or self._pixmap is None or event.button() != Qt.MouseButton.LeftButton:
-            return
+    def select_region(self, rect: tuple[int, int, int, int] | None) -> None:
+        self._selected_rect = rect
+        self._selected = None if rect is None else (rect[0], rect[1])
+        self.update()
+
+    def _cell_at(self, event) -> tuple[int, int] | None:
+        if self._game_map is None or self._pixmap is None:
+            return None
         ox = (self.width() - self._pixmap.width()) // 2
         oy = (self.height() - self._pixmap.height()) // 2
         x = int((event.position().x() - ox) // self._cell)
         y = int((event.position().y() - oy) // self._cell)
         if 0 <= x < self._game_map.width and 0 <= y < self._game_map.height:
-            self._selected = (x, y)
-            self.cell_clicked.emit(x, y)
-            self.update()
+            return x, y
+        return None
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        cell = self._cell_at(event)
+        if cell is None:
+            return
+        self._drag_start = cell
+        self._drag_rect = (cell[0], cell[1], cell[0], cell[1])
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_start is None:
+            return
+        cell = self._cell_at(event)
+        if cell is None:
+            return
+        self._drag_rect = normalize_rect(self._drag_start[0], self._drag_start[1], cell[0], cell[1])
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton or self._drag_start is None:
+            return
+        cell = self._cell_at(event) or self._drag_start
+        rect = normalize_rect(self._drag_start[0], self._drag_start[1], cell[0], cell[1])
+        self._drag_start = None
+        self._drag_rect = None
+        self._selected_rect = rect
+        self._selected = (rect[0], rect[1])
+        self.region_selected.emit(rect[0], rect[1], rect[2], rect[3])
+        self.cell_clicked.emit(rect[0], rect[1])
+        self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         del event
@@ -131,10 +176,16 @@ class MapGridPreview(QWidget):
                 self._cell,
                 self._marker_color,
             )
-        if self._selected is not None:
-            x, y = self._selected
+        rect = self._drag_rect or self._selected_rect
+        if rect is not None:
+            x0, y0, x1, y1 = rect
             painter.setPen(self._select_color)
-            painter.drawRect(ox + x * self._cell, oy + y * self._cell, self._cell - 1, self._cell - 1)
+            painter.drawRect(
+                ox + x0 * self._cell,
+                oy + y0 * self._cell,
+                (x1 - x0 + 1) * self._cell - 1,
+                (y1 - y0 + 1) * self._cell - 1,
+            )
         painter.end()
 
 
@@ -148,6 +199,8 @@ class WorldPanel(QWidget):
         self._to_map = ""
         self._from_cell: tuple[int, int] | None = None
         self._to_cell: tuple[int, int] | None = None
+        self._from_region: tuple[int, int, int, int] | None = None
+        self._to_region: tuple[int, int, int, int] | None = None
         self._game_window: GameWindow | None = None
         self._dialogue_dialog: DialogueEditorDialog | None = None
         self._dialogue_uid = 0
@@ -246,9 +299,10 @@ class WorldPanel(QWidget):
         center_layout = QVBoxLayout(center)
         center_layout.setContentsMargins(8, 8, 8, 8)
         hint = QLabel(
-            "왼쪽·오른쪽 맵에서 칸을 하나씩 누르면 서로 오갈 수 있게 양방향으로 연결됩니다. "
-            "다른 맵과도 이어서 연결하려면 「다른 맵 연결 추가」로 도착 맵을 바꾼 뒤 칸을 다시 찍으세요. "
-            "주황=이 맵의 이동 칸, 초록=상대 맵의 이동 칸."
+            "왼쪽·오른쪽 맵에서 칸을 누르면 한 칸 연결, 드래그하면 사각형 구역 연결입니다. "
+            "양쪽 구역의 가로·세로 칸 수가 같아야 하고, 밟은 칸과 같은 상대 위치로 도착합니다. "
+            "다른 맵과도 이어서 연결하려면 「다른 맵 연결 추가」를 누르세요. "
+            "주황=이 맵의 이동 구역, 초록=상대 맵의 이동 구역."
         )
         hint.setWordWrap(True)
         hint.setObjectName("hint")
@@ -262,9 +316,9 @@ class WorldPanel(QWidget):
         from_layout.addWidget(self.from_map_combo)
         self.from_preview = MapGridPreview(empty_hint="출발 맵을 고르세요")
         self.from_preview.set_colors(marker=QColor(255, 180, 40, 130), select=QColor("#ffe08a"))
-        self.from_preview.cell_clicked.connect(self._on_from_cell)
+        self.from_preview.region_selected.connect(self._on_from_region)
         from_layout.addWidget(self.from_preview, 1)
-        self.from_cell_label = QLabel("출발 칸: (없음)")
+        self.from_cell_label = QLabel("출발 구역: (없음)")
         from_layout.addWidget(self.from_cell_label)
         maps_row.addWidget(from_box)
 
@@ -275,9 +329,9 @@ class WorldPanel(QWidget):
         to_layout.addWidget(self.to_map_combo)
         self.to_preview = MapGridPreview(empty_hint="도착 맵을 고르세요")
         self.to_preview.set_colors(marker=QColor(80, 200, 120, 130), select=QColor("#8cffb0"))
-        self.to_preview.cell_clicked.connect(self._on_to_cell)
+        self.to_preview.region_selected.connect(self._on_to_region)
         to_layout.addWidget(self.to_preview, 1)
-        self.to_cell_label = QLabel("도착 칸: (없음)")
+        self.to_cell_label = QLabel("도착 구역: (없음)")
         to_layout.addWidget(self.to_cell_label)
         maps_row.addWidget(to_box)
         maps_row.setStretchFactor(0, 1)
@@ -300,8 +354,8 @@ class WorldPanel(QWidget):
         )
         self.add_link_button.clicked.connect(self._start_another_link)
         link_row.addWidget(self.add_link_button)
-        self.clear_transfer_button = QPushButton("이 칸 연결 지우기")
-        self.clear_transfer_button.setToolTip("선택한 칸의 양방향 연결을 모두 지웁니다.")
+        self.clear_transfer_button = QPushButton("이 구역 연결 지우기")
+        self.clear_transfer_button.setToolTip("선택한 구역의 양방향 연결을 모두 지웁니다.")
         self.clear_transfer_button.clicked.connect(self._clear_transfer)
         link_row.addWidget(self.clear_transfer_button)
         center_layout.addLayout(link_row)
@@ -430,6 +484,8 @@ class WorldPanel(QWidget):
         self._to_map = ""
         self._from_cell = None
         self._to_cell = None
+        self._from_region = None
+        self._to_region = None
         self.reload_lists()
         index = self.main_map_combo.findData(world.main_map)
         if index >= 0:
@@ -495,7 +551,8 @@ class WorldPanel(QWidget):
     def _load_from_map(self, name: str) -> None:
         self._from_map = name
         self._from_cell = None
-        self.from_cell_label.setText("출발 칸: (없음)")
+        self.from_cell_label.setText("출발 구역: (없음)")
+        self._from_region = None
         game_map = self._ensure_map(name)
         if game_map is None:
             self.from_preview.set_map(None)
@@ -506,9 +563,10 @@ class WorldPanel(QWidget):
             self._update_link_label()
             return
         markers = {
-            (item.from_x, item.from_y)
+            cell
             for item in self._world.transfers
             if item.from_map == name
+            for cell in item.source_cells()
         }
         self.from_preview.set_map(game_map, markers=markers)
         self.music_label.setText(self._world.music_for(name) or "음악 없음")
@@ -520,7 +578,8 @@ class WorldPanel(QWidget):
     def _load_to_map(self, name: str) -> None:
         self._to_map = name
         self._to_cell = None
-        self.to_cell_label.setText("도착 칸: (없음)")
+        self._to_region = None
+        self.to_cell_label.setText("도착 구역: (없음)")
         game_map = self._ensure_map(name)
         if game_map is None:
             self.to_preview.set_map(None)
@@ -533,9 +592,10 @@ class WorldPanel(QWidget):
         if not self._from_map:
             return set()
         return {
-            (item.to_x, item.to_y)
+            cell
             for item in self._world.transfers
             if item.from_map == self._from_map and item.to_map == to_map
+            for cell in item.dest_cells()
         }
 
     def _refresh_to_markers(self) -> None:
@@ -547,6 +607,7 @@ class WorldPanel(QWidget):
             markers=self._arrival_markers(self._to_map),
             selected=self._to_cell,
         )
+        self.to_preview.select_region(self._to_region)
 
     def _fill_npc_list(self, game_map: GameMap) -> None:
         self._filling_npcs = True
@@ -566,49 +627,59 @@ class WorldPanel(QWidget):
         for item in self._world.transfers:
             if item.from_map != self._from_map:
                 continue
-            key = tuple(
-                sorted(
-                    [
-                        (item.from_map, item.from_x, item.from_y),
-                        (item.to_map, item.to_x, item.to_y),
-                    ]
-                )
-            )
+            source = rect_of_cells(item.source_cells()) or (item.from_x, item.from_y, item.from_x, item.from_y)
+            dest = rect_of_cells(item.dest_cells()) or (item.to_x, item.to_y, item.to_x, item.to_y)
+            key = tuple(sorted([(item.from_map, source), (item.to_map, dest)]))
             if key in seen:
                 continue
             seen.add(key)
             text = (
-                f"{self._from_map} ({item.from_x},{item.from_y})  ↔  "
-                f"{item.to_map} ({item.to_x},{item.to_y})  · "
+                f"{self._from_map} {self._region_text(source)}  ↔  "
+                f"{item.to_map} {self._region_text(dest)}  · "
                 f"{NPC_DIRECTION_LABELS.get(item.facing, item.facing)}"
                 f"/{NPC_DIRECTION_LABELS.get(opposite_facing(item.facing), opposite_facing(item.facing))}"
             )
             row = QListWidgetItem(text)
             row.setData(
                 Qt.ItemDataRole.UserRole,
-                (item.from_x, item.from_y, item.to_map, item.to_x, item.to_y, item.facing),
+                (source, item.to_map, dest, item.facing),
             )
             self.transfer_list.addItem(row)
         linked = self._world.linked_maps(self._from_map) if self._from_map else []
         self.linked_maps_label.setText(", ".join(linked) if linked else "(없음)")
 
-    def _on_from_cell(self, x: int, y: int) -> None:
-        self._from_cell = (x, y)
-        self.from_cell_label.setText(f"출발 칸: ({x}, {y})")
-        transfer = self._world.transfer_at(self._from_map, x, y)
-        if transfer is not None:
+    def _region_text(self, rect: tuple[int, int, int, int]) -> str:
+        x0, y0, x1, y1 = rect
+        if x0 == x1 and y0 == y1:
+            return f"({x0},{y0})"
+        return f"({x0},{y0})-({x1},{y1})"
+
+    def _on_from_region(self, x0: int, y0: int, x1: int, y1: int) -> None:
+        self._from_region = normalize_rect(x0, y0, x1, y1)
+        self._from_cell = (self._from_region[0], self._from_region[1])
+        self.from_cell_label.setText(f"출발 구역: {self._region_text(self._from_region)}")
+        self.from_preview.select_region(self._from_region)
+        transfer = self._world.transfer_at(self._from_map, x0, y0)
+        if transfer is None:
+            transfer = self._world.transfer_at(self._from_map, self._from_region[0], self._from_region[1])
+        if transfer is not None and self._from_region[0] == self._from_region[2] and self._from_region[1] == self._from_region[3]:
             index = self.to_map_combo.findData(transfer.to_map)
             if index >= 0 and self.to_map_combo.currentIndex() != index:
                 self.to_map_combo.setCurrentIndex(index)
             else:
                 self._to_map = transfer.to_map
-            self._to_cell = (transfer.to_x, transfer.to_y)
-            self.to_cell_label.setText(f"도착 칸: ({transfer.to_x}, {transfer.to_y})")
+            self._from_region = rect_of_cells(transfer.source_cells()) or self._from_region
+            dest_region = rect_of_cells(transfer.dest_cells()) or (transfer.to_x, transfer.to_y, transfer.to_x, transfer.to_y)
+            self.from_cell_label.setText(f"출발 구역: {self._region_text(self._from_region)}")
+            self.from_preview.select_region(self._from_region)
             facing = self.facing_combo.findData(transfer.facing)
             if facing >= 0:
                 self.facing_combo.blockSignals(True)
                 self.facing_combo.setCurrentIndex(facing)
                 self.facing_combo.blockSignals(False)
+            self._to_region = dest_region
+            self._to_cell = (self._to_region[0], self._to_region[1])
+            self.to_cell_label.setText(f"도착 구역: {self._region_text(self._to_region)}")
             game_map = self._ensure_map(self._to_map)
             if game_map is not None:
                 self.to_preview.set_map(
@@ -616,51 +687,68 @@ class WorldPanel(QWidget):
                     markers=self._arrival_markers(self._to_map),
                     selected=self._to_cell,
                 )
+                self.to_preview.select_region(self._to_region)
+            self._update_link_label()
+            return
         self._try_link()
         self._update_link_label()
 
-    def _on_to_cell(self, x: int, y: int) -> None:
-        self._to_cell = (x, y)
-        self.to_cell_label.setText(f"도착 칸: ({x}, {y})")
+    def _on_to_region(self, x0: int, y0: int, x1: int, y1: int) -> None:
+        self._to_region = normalize_rect(x0, y0, x1, y1)
+        self._to_cell = (self._to_region[0], self._to_region[1])
+        self.to_cell_label.setText(f"도착 구역: {self._region_text(self._to_region)}")
+        self.to_preview.select_region(self._to_region)
         self._try_link()
         self._update_link_label()
 
     def _try_link(self) -> None:
-        if not self._from_map or not self._to_map or self._from_cell is None or self._to_cell is None:
+        if not self._from_map or not self._to_map or self._from_region is None or self._to_region is None:
             return
-        fx, fy = self._from_cell
-        tx, ty = self._to_cell
+        from_cells = cells_in_rect(*self._from_region)
+        to_cells = cells_in_rect(*self._to_region)
+        fx, fy = self._from_region[0], self._from_region[1]
+        tx, ty = self._to_region[0], self._to_region[1]
         facing = str(self.facing_combo.currentData() or "S")
-        self._world.set_transfer(
-            MapTransfer(
-                from_map=self._from_map,
-                from_x=fx,
-                from_y=fy,
-                to_map=self._to_map,
-                to_x=tx,
-                to_y=ty,
-                facing=facing,
-            ),
-            mutual=True,
-        )
+        multi = len(from_cells) > 1 or len(to_cells) > 1
+        try:
+            self._world.set_transfer(
+                MapTransfer(
+                    from_map=self._from_map,
+                    from_x=fx,
+                    from_y=fy,
+                    to_map=self._to_map,
+                    to_x=tx,
+                    to_y=ty,
+                    facing=facing,
+                    from_cells=from_cells if multi else [],
+                    to_cells=to_cells if multi else [],
+                ),
+                mutual=True,
+            )
+        except ValueError as exc:
+            QMessageBox.information(self, "월드", str(exc))
+            return
         from_map = self._maps.get(self._from_map)
         if from_map is not None:
             markers = {
-                (item.from_x, item.from_y)
+                cell
                 for item in self._world.transfers
                 if item.from_map == self._from_map
+                for cell in item.source_cells()
             }
             self.from_preview.set_map(from_map, markers=markers, selected=self._from_cell)
+            self.from_preview.select_region(self._from_region)
         self._refresh_to_markers()
         self._fill_transfer_list()
         back = opposite_facing(facing)
         self.append_log(
-            f"양방향 연결: {self._from_map}({fx},{fy}) ↔ {self._to_map}({tx},{ty}) "
+            f"양방향 연결: {self._from_map}{self._region_text(self._from_region)} ↔ "
+            f"{self._to_map}{self._region_text(self._to_region)} "
             f"({NPC_DIRECTION_LABELS.get(facing, facing)}/{NPC_DIRECTION_LABELS.get(back, back)})"
         )
 
     def _on_facing_changed(self, *_args) -> None:
-        if self._from_cell is None or self._to_cell is None or not self._from_map or not self._to_map:
+        if self._from_region is None or self._to_region is None or not self._from_map or not self._to_map:
             return
         self._try_link()
 
@@ -670,7 +758,8 @@ class WorldPanel(QWidget):
             QMessageBox.information(self, "월드", "먼저 왼쪽에서 출발 맵을 고르세요.")
             return
         self._to_cell = None
-        self.to_cell_label.setText("도착 칸: (없음)")
+        self._to_region = None
+        self.to_cell_label.setText("도착 구역: (없음)")
         self.to_map_combo.blockSignals(True)
         self.to_map_combo.setCurrentIndex(0)
         self.to_map_combo.blockSignals(False)
@@ -678,24 +767,27 @@ class WorldPanel(QWidget):
         self.to_preview.set_map(None)
         self._update_link_label()
         self.to_map_combo.showPopup()
-        self.append_log("다른 맵 연결: 오른쪽에서 새 도착 맵을 고른 뒤 칸을 누르세요.")
+        self.append_log("다른 맵 연결: 오른쪽에서 새 도착 맵을 고른 뒤 칸을 누르거나 드래그하세요.")
 
     def _clear_transfer(self) -> None:
         if not self._from_map or self._from_cell is None:
-            QMessageBox.information(self, "월드", "지울 칸을 왼쪽 맵에서 고르세요.")
+            QMessageBox.information(self, "월드", "지울 구역을 왼쪽 맵에서 고르세요.")
             return
         x, y = self._from_cell
         self._world.remove_transfer(self._from_map, x, y, mutual=True)
         self._to_cell = None
-        self.to_cell_label.setText("도착 칸: (없음)")
+        self._to_region = None
+        self.to_cell_label.setText("도착 구역: (없음)")
         from_map = self._maps.get(self._from_map)
         if from_map is not None:
             markers = {
-                (item.from_x, item.from_y)
+                cell
                 for item in self._world.transfers
                 if item.from_map == self._from_map
+                for cell in item.source_cells()
             }
             self.from_preview.set_map(from_map, markers=markers, selected=self._from_cell)
+            self.from_preview.select_region(self._from_region)
         self._refresh_to_markers()
         self._fill_transfer_list()
         self._update_link_label()
@@ -703,19 +795,20 @@ class WorldPanel(QWidget):
 
     def _on_transfer_list_clicked(self, item: QListWidgetItem) -> None:
         data = item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(data, tuple) or len(data) < 5:
+        if not isinstance(data, tuple) or len(data) < 4:
             return
-        from_x, from_y, to_map, to_x, to_y = data[:5]
-        facing = data[5] if len(data) > 5 else "S"
-        self._from_cell = (int(from_x), int(from_y))
-        self.from_cell_label.setText(f"출발 칸: ({from_x}, {from_y})")
-        self.from_preview.select_cell(self._from_cell)
+        source, to_map, dest, facing = data
+        self._from_region = tuple(source)
+        self._from_cell = (self._from_region[0], self._from_region[1])
+        self.from_cell_label.setText(f"출발 구역: {self._region_text(self._from_region)}")
+        self.from_preview.select_region(self._from_region)
         index = self.to_map_combo.findData(str(to_map))
         if index >= 0:
             self.to_map_combo.setCurrentIndex(index)
-        self._to_cell = (int(to_x), int(to_y))
-        self.to_cell_label.setText(f"도착 칸: ({to_x}, {to_y})")
-        self.to_preview.select_cell(self._to_cell)
+        self._to_region = tuple(dest)
+        self._to_cell = (self._to_region[0], self._to_region[1])
+        self.to_cell_label.setText(f"도착 구역: {self._region_text(self._to_region)}")
+        self.to_preview.select_region(self._to_region)
         facing_index = self.facing_combo.findData(str(facing))
         if facing_index >= 0:
             self.facing_combo.blockSignals(True)
@@ -724,17 +817,16 @@ class WorldPanel(QWidget):
         self._update_link_label()
 
     def _update_link_label(self) -> None:
-        if self._from_map and self._from_cell and self._to_map and self._to_cell:
-            fx, fy = self._from_cell
-            tx, ty = self._to_cell
+        if self._from_map and self._from_region and self._to_map and self._to_region:
             facing = str(self.facing_combo.currentData() or "S")
             back = opposite_facing(facing)
             self.link_label.setText(
-                f"양방향: {self._from_map} ({fx},{fy})  ↔  {self._to_map} ({tx},{ty})  · "
+                f"양방향: {self._from_map} {self._region_text(self._from_region)}  ↔  "
+                f"{self._to_map} {self._region_text(self._to_region)}  · "
                 f"{NPC_DIRECTION_LABELS.get(facing, facing)}/{NPC_DIRECTION_LABELS.get(back, back)}"
             )
-        elif self._from_map and self._from_cell:
-            fx, fy = self._from_cell
+        elif self._from_map and self._from_region:
+            fx, fy = self._from_region[0], self._from_region[1]
             self.link_label.setText(
                 f"연결 중: {self._from_map} ({fx},{fy}) ↔ (오른쪽에서 맵·칸을 고르세요)"
             )

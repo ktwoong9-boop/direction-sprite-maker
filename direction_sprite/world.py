@@ -22,9 +22,86 @@ def opposite_facing(facing: str) -> str:
     return _OPPOSITE_FACING.get(facing, "S")
 
 
+def transfer_to_json(item: MapTransfer) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "from_map": item.from_map,
+        "from_x": item.from_x,
+        "from_y": item.from_y,
+        "to_map": item.to_map,
+        "to_x": item.to_x,
+        "to_y": item.to_y,
+        "facing": item.facing,
+    }
+    if len(item.source_cells()) > 1 or len(item.dest_cells()) > 1:
+        payload["from_cells"] = [[x, y] for x, y in item.source_cells()]
+        payload["to_cells"] = [[x, y] for x, y in item.dest_cells()]
+    return payload
+
+
+def transfer_from_json(item: dict) -> MapTransfer:
+    from_cells = parse_cells(item.get("from_cells"))
+    to_cells = parse_cells(item.get("to_cells"))
+    from_x = int(item.get("from_x") or 0)
+    from_y = int(item.get("from_y") or 0)
+    to_x = int(item.get("to_x") or 0)
+    to_y = int(item.get("to_y") or 0)
+    if from_cells:
+        origin = rect_of_cells(from_cells)
+        if origin is not None:
+            from_x, from_y = origin[0], origin[1]
+    if to_cells:
+        origin = rect_of_cells(to_cells)
+        if origin is not None:
+            to_x, to_y = origin[0], origin[1]
+    return MapTransfer(
+        from_map=str(item.get("from_map") or ""),
+        from_x=from_x,
+        from_y=from_y,
+        to_map=str(item.get("to_map") or ""),
+        to_x=to_x,
+        to_y=to_y,
+        facing=str(item.get("facing") or "S"),
+        from_cells=from_cells,
+        to_cells=to_cells,
+    )
+
+
+def normalize_rect(x0: int, y0: int, x1: int, y1: int) -> tuple[int, int, int, int]:
+    return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+
+def cells_in_rect(x0: int, y0: int, x1: int, y1: int) -> list[tuple[int, int]]:
+    left, top, right, bottom = normalize_rect(x0, y0, x1, y1)
+    return [(x, y) for y in range(top, bottom + 1) for x in range(left, right + 1)]
+
+
+def rect_of_cells(cells: list[tuple[int, int]]) -> tuple[int, int, int, int] | None:
+    if not cells:
+        return None
+    xs = [cell[0] for cell in cells]
+    ys = [cell[1] for cell in cells]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def parse_cells(raw: object) -> list[tuple[int, int]]:
+    cells: list[tuple[int, int]] = []
+    if not isinstance(raw, list):
+        return cells
+    seen: set[tuple[int, int]] = set()
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        cell = (int(item[0]), int(item[1]))
+        if cell in seen:
+            continue
+        seen.add(cell)
+        cells.append(cell)
+    return cells
+
+
 @dataclass
 class MapTransfer:
-    """Step onto (from_x, from_y) on from_map to arrive on to_map."""
+    """Step onto a cell or rectangle on from_map to arrive on to_map."""
 
     from_map: str
     from_x: int
@@ -33,8 +110,32 @@ class MapTransfer:
     to_x: int
     to_y: int
     facing: str = "S"
+    from_cells: list[tuple[int, int]] = field(default_factory=list)
+    to_cells: list[tuple[int, int]] = field(default_factory=list)
+
+    def source_cells(self) -> list[tuple[int, int]]:
+        return list(self.from_cells) if self.from_cells else [(self.from_x, self.from_y)]
+
+    def dest_cells(self) -> list[tuple[int, int]]:
+        return list(self.to_cells) if self.to_cells else [(self.to_x, self.to_y)]
+
+    def contains(self, x: int, y: int) -> bool:
+        return (x, y) in set(self.source_cells())
+
+    def regions_match(self) -> bool:
+        source = rect_of_cells(self.source_cells())
+        dest = rect_of_cells(self.dest_cells())
+        if source is None or dest is None:
+            return False
+        return (source[2] - source[0], source[3] - source[1]) == (dest[2] - dest[0], dest[3] - dest[1])
+
+    def arrival_for(self, x: int, y: int) -> tuple[int, int]:
+        source = rect_of_cells(self.source_cells()) or (self.from_x, self.from_y, self.from_x, self.from_y)
+        dest = rect_of_cells(self.dest_cells()) or (self.to_x, self.to_y, self.to_x, self.to_y)
+        return dest[0] + (x - source[0]), dest[1] + (y - source[1])
 
     def reversed(self) -> MapTransfer:
+        multi = bool(self.from_cells or self.to_cells)
         return MapTransfer(
             from_map=self.to_map,
             from_x=self.to_x,
@@ -43,6 +144,8 @@ class MapTransfer:
             to_x=self.from_x,
             to_y=self.from_y,
             facing=opposite_facing(self.facing),
+            from_cells=self.dest_cells() if multi else [],
+            to_cells=self.source_cells() if multi else [],
         )
 
 
@@ -455,41 +558,49 @@ class WorldData:
 
     def transfer_at(self, map_name: str, x: int, y: int) -> MapTransfer | None:
         for transfer in self.transfers:
-            if (
-                transfer.from_map == map_name
-                and transfer.from_x == x
-                and transfer.from_y == y
-            ):
+            if transfer.from_map == map_name and transfer.contains(x, y):
                 return transfer
         return None
 
+    def _drop_overlapping(self, map_name: str, cells: list[tuple[int, int]]) -> None:
+        occupied = set(cells)
+        kept: list[MapTransfer] = []
+        for item in self.transfers:
+            if item.from_map == map_name and occupied.intersection(item.source_cells()):
+                continue
+            kept.append(item)
+        self.transfers = kept
+
     def set_transfer(self, transfer: MapTransfer, *, mutual: bool = True) -> None:
-        """Link a cell to another map. By default also links the return path."""
-        self.remove_transfer(transfer.from_map, transfer.from_x, transfer.from_y)
+        """Link a cell or rectangle to another map. By default also links the return path."""
+        if not transfer.regions_match():
+            raise ValueError("출발 구역과 도착 구역의 가로·세로 칸 수가 같아야 합니다.")
+        self._drop_overlapping(transfer.from_map, transfer.source_cells())
         self.transfers.append(transfer)
         if mutual:
             back = transfer.reversed()
-            self.remove_transfer(back.from_map, back.from_x, back.from_y)
+            self._drop_overlapping(back.from_map, back.source_cells())
             self.transfers.append(back)
 
     def remove_transfer(self, map_name: str, x: int, y: int, *, mutual: bool = True) -> None:
         existing = self.transfer_at(map_name, x, y)
+        if existing is None:
+            return
+        source = set(existing.source_cells())
         self.transfers = [
             item
             for item in self.transfers
-            if not (item.from_map == map_name and item.from_x == x and item.from_y == y)
+            if not (item.from_map == map_name and source.intersection(item.source_cells()))
         ]
-        if mutual and existing is not None:
+        if mutual:
+            dest = set(existing.dest_cells())
             self.transfers = [
                 item
                 for item in self.transfers
                 if not (
                     item.from_map == existing.to_map
-                    and item.from_x == existing.to_x
-                    and item.from_y == existing.to_y
                     and item.to_map == existing.from_map
-                    and item.to_x == existing.from_x
-                    and item.to_y == existing.from_y
+                    and dest.intersection(item.source_cells())
                 )
             ]
 
@@ -592,18 +703,7 @@ class WorldData:
             "main_map": self.main_map,
             "protagonist": self.protagonist,
             "map_music": dict(self.map_music),
-            "transfers": [
-                {
-                    "from_map": item.from_map,
-                    "from_x": item.from_x,
-                    "from_y": item.from_y,
-                    "to_map": item.to_map,
-                    "to_x": item.to_x,
-                    "to_y": item.to_y,
-                    "facing": item.facing,
-                }
-                for item in self.transfers
-            ],
+            "transfers": [transfer_to_json(item) for item in self.transfers],
             "dialogues": [dialogue_to_json(item) for item in self.dialogues],
         }
 
@@ -611,15 +711,7 @@ class WorldData:
     def from_json(cls, data: dict, *, folder: Path | None = None) -> WorldData:
         del folder
         transfers = [
-            MapTransfer(
-                from_map=str(item.get("from_map") or ""),
-                from_x=int(item.get("from_x") or 0),
-                from_y=int(item.get("from_y") or 0),
-                to_map=str(item.get("to_map") or ""),
-                to_x=int(item.get("to_x") or 0),
-                to_y=int(item.get("to_y") or 0),
-                facing=str(item.get("facing") or "S"),
-            )
+            transfer_from_json(item)
             for item in data.get("transfers") or []
             if isinstance(item, dict)
         ]

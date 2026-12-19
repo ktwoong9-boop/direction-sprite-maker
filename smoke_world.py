@@ -63,6 +63,65 @@ def main() -> int:
     loaded = load_world("__smoke_world__")
     assert loaded.main_map == maps[0]
     assert loaded.protagonist == heroes[0]
+    legacy = WorldData.from_json(
+        {
+            "name": "legacy",
+            "main_map": maps[0],
+            "transfers": [
+                {
+                    "from_map": maps[0],
+                    "from_x": 2,
+                    "from_y": 3,
+                    "to_map": maps[min(1, len(maps) - 1)],
+                    "to_x": 4,
+                    "to_y": 5,
+                    "facing": "E",
+                }
+            ],
+        }
+    )
+    assert legacy.transfer_at(maps[0], 2, 3) is not None
+    assert legacy.transfer_at(maps[0], 2, 4) is None
+    if len(maps) > 1 and game_map.width > 3 and game_map.height > 3:
+        other = load_map(maps[1])
+        if other.width > 4 and other.height > 4:
+            region = MapTransfer(
+                maps[0],
+                1,
+                1,
+                maps[1],
+                2,
+                2,
+                "S",
+                from_cells=[(1, 1), (2, 1)],
+                to_cells=[(2, 2), (3, 2)],
+            )
+            world.set_transfer(region, mutual=True)
+            save_world(world)
+            loaded = load_world("__smoke_world__")
+            found = loaded.transfer_at(maps[0], 2, 1)
+            assert found is not None
+            assert found.arrival_for(2, 1) == (3, 2)
+            back = loaded.transfer_at(maps[1], 3, 2)
+            assert back is not None
+            assert back.arrival_for(3, 2) == (2, 1)
+            window = GameWindow(loaded, world_name="__smoke_world__")
+            size = game_map.tile_size
+            window._canvas._transfer_lock = False
+            window._canvas._transfer_ready_at = 0.0
+            window._canvas._position.setX((2 + 0.5) * size)
+            window._canvas._position.setY((1 + 0.5) * size)
+            window._canvas._check_transfer()
+            window._canvas._apply_pending_transfer()
+            assert window._canvas.current_map_name() == maps[1]
+            arrived_x = int(window._canvas._position.x() // other.tile_size)
+            arrived_y = int(window._canvas._position.y() // other.tile_size)
+            assert (arrived_x, arrived_y) == (3, 2)
+            window.close()
+            loaded.remove_transfer(maps[0], 2, 1, mutual=True)
+            assert loaded.transfer_at(maps[0], 1, 1) is None
+            assert loaded.transfer_at(maps[1], 2, 2) is None
+            world = loaded
 
     window = GameWindow(loaded, world_name="__smoke_world__")
     assert window._canvas.current_map_name() == maps[0]

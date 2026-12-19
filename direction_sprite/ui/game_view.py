@@ -717,12 +717,13 @@ class GameCanvas(QWidget):
             return
         if not transfer.to_map.strip():
             return
+        to_x, to_y = transfer.arrival_for(cell_x, cell_y)
         # Lock immediately so the same frame / held key cannot queue more hops.
         self._transfer_lock = True
         self._pending_transfer = (
             transfer.to_map,
-            transfer.to_x,
-            transfer.to_y,
+            to_x,
+            to_y,
             transfer.facing or "S",
         )
 
