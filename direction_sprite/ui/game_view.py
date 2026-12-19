@@ -311,6 +311,11 @@ class GameCanvas(QWidget):
             self._interact()
             return
         if key == Qt.Key.Key_Space:
+            # Near an NPC that has saved dialogue, Space opens or advances talk.
+            # Otherwise Space stays the jump key.
+            if self._talk is not None or self._dialogue_actor() is not None:
+                self._interact()
+                return
             self.jump()
             return
         if key == Qt.Key.Key_A:
@@ -359,9 +364,10 @@ class GameCanvas(QWidget):
         origin_y = self.height() / 2 - self._position.y()
         self._paint_chunks(painter, cache, origin_x, origin_y)
         self._paint_sorted(painter, cache, origin_x, origin_y, size)
-        controls = "방향키·W/D 이동 · 두 번: 달리기 · Space 점프 · A 공격 · S 필살기 · 1~4 행동 · E 대화"
+        self._paint_talk_mark(painter, cache, origin_x, origin_y, size)
+        controls = "방향키·W/D 이동 · 두 번: 달리기 · Space 점프/대화 · A 공격 · S 필살기 · 1~4 행동 · E 대화"
         if self._talk is not None:
-            controls = "E: 다음 / 닫기"
+            controls = "Space·E: 다음 / 닫기"
         painter.setPen(QColor("#f2f2f2"))
         painter.drawText(
             12,
@@ -505,31 +511,84 @@ class GameCanvas(QWidget):
             content,
         )
 
+    def _paint_talk_mark(
+        self,
+        painter: QPainter,
+        cache: _MapCache,
+        origin_x: float,
+        origin_y: float,
+        size: int,
+    ) -> None:
+        if self._talk is not None:
+            return
+        actor = self._dialogue_actor()
+        if actor is None:
+            return
+        npc = cache.game_map.npc_defs[actor.def_index] if actor.def_index < len(cache.game_map.npc_defs) else None
+        head_lift = (float(npc.picture_height) * size if npc is not None else self._display_height) + 14
+        cx = origin_x + actor.x
+        head_y = origin_y + actor.y - head_lift
+        bubble = QRectF(cx - 18, head_y - 28, 36, 24)
+        painter.setPen(QColor(255, 255, 255, 210))
+        painter.setBrush(QColor(20, 22, 30, 170))
+        painter.drawRoundedRect(bubble, 10, 10)
+        tail = bubble.center()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 22, 30, 170))
+        painter.drawEllipse(QPointF(tail.x(), bubble.bottom() + 5), 3.0, 3.0)
+        font = QFont(painter.font())
+        font.setBold(True)
+        font.setPointSize(12)
+        painter.setFont(font)
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(bubble, Qt.AlignmentFlag.AlignCenter, "...")
+
     def _paint_talk(self, painter: QPainter) -> None:
         talk = self._talk
         if talk is None:
             return
-        box = QRectF(24, self.height() - 150, self.width() - 48, 110)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(20, 20, 28, 220))
-        painter.drawRoundedRect(box, 10, 10)
+        margin = 18
+        box_h = 128
+        box = QRectF(margin, self.height() - box_h - 28, self.width() - margin * 2, box_h)
+        painter.setPen(QColor(255, 255, 255, 70))
+        painter.setBrush(QColor(16, 18, 26, 150))
+        painter.drawRoundedRect(box, 12, 12)
         text_left = box.left() + 16
-        if talk.face is not None:
-            face_size = 72
+        if talk.face is not None and not talk.face.isNull():
+            face_size = 92.0
+            face_rect = QRectF(
+                box.left() + 14,
+                box.top() + (box.height() - face_size) / 2,
+                face_size,
+                face_size,
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(8, 10, 16, 120))
+            painter.drawRoundedRect(face_rect.adjusted(-4, -4, 4, 4), 8, 8)
             painter.drawPixmap(
-                QRectF(box.left() + 12, box.top() + 18, face_size, face_size),
+                face_rect,
                 talk.face,
                 QRectF(0, 0, talk.face.width(), talk.face.height()),
             )
-            text_left = box.left() + 100
-        painter.setPen(QColor("#f5f5f5"))
-        font = QFont(painter.font())
-        font.setPointSize(11)
-        painter.setFont(font)
+            text_left = face_rect.right() + 16
+        title = QFont(painter.font())
+        title.setBold(True)
+        title.setPointSize(12)
+        painter.setFont(title)
+        painter.setPen(QColor("#f4f6fb"))
+        painter.drawText(
+            QRectF(text_left, box.top() + 12, box.right() - text_left - 16, 24),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            talk.name,
+        )
+        body = QFont(painter.font())
+        body.setBold(False)
+        body.setPointSize(11)
+        painter.setFont(body)
         line = talk.lines[talk.line_index] if talk.lines else ""
         painter.drawText(
-            QRectF(text_left, box.top() + 18, box.right() - text_left - 16, box.height() - 36),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
+            QRectF(text_left, box.top() + 40, box.right() - text_left - 16, box.height() - 54),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
             line,
         )
 
@@ -821,6 +880,27 @@ class GameCanvas(QWidget):
                 best_dist = dist
         return best
 
+    def _saved_dialogue(self, actor: _NpcActor) -> list[str]:
+        if self._world is None:
+            return []
+        return [line for line in self._world.dialogue_for(self._map_name, actor.placement_uid) if line.strip()]
+
+    def _dialogue_actor(self) -> _NpcActor | None:
+        cache = self._cache
+        if cache is None:
+            return None
+        radius = NPC_TALK_RADIUS * cache.game_map.tile_size
+        best: _NpcActor | None = None
+        best_dist = radius
+        for actor in self._actors:
+            if not self._saved_dialogue(actor):
+                continue
+            dist = math.hypot(actor.x - self._position.x(), actor.y - self._position.y())
+            if dist < best_dist:
+                best = actor
+                best_dist = dist
+        return best
+
     def _interact(self) -> None:
         cache = self._cache
         if cache is None:
@@ -831,15 +911,13 @@ class GameCanvas(QWidget):
                 self._talk = None
             self.update()
             return
-        actor = self._nearest_npc(NPC_TALK_RADIUS * cache.game_map.tile_size)
+        actor = self._dialogue_actor()
+        if actor is None:
+            actor = self._nearest_npc(NPC_TALK_RADIUS * cache.game_map.tile_size)
         if actor is None:
             return
         npc = cache.game_map.npc_defs[actor.def_index]
-        lines = []
-        if self._world is not None:
-            lines = self._world.dialogue_for(self._map_name, actor.placement_uid)
-        if not lines:
-            lines = _default_talk_lines(npc)
+        lines = self._saved_dialogue(actor) or _default_talk_lines(npc)
         face = cache.npc_faces[actor.def_index] if actor.def_index < len(cache.npc_faces) else None
         self._talk = _TalkState(
             def_index=actor.def_index,
@@ -859,12 +937,17 @@ class GameCanvas(QWidget):
         if cache is None or self._talk is not None:
             self._talk_hint = ""
             return
+        actor = self._dialogue_actor()
+        if actor is not None and actor.def_index < len(cache.game_map.npc_defs):
+            npc = cache.game_map.npc_defs[actor.def_index]
+            self._talk_hint = f"[Space] {npc.name or 'NPC'}{_wa(npc.name or 'NPC')} 대화"
+            return
         actor = self._nearest_npc(NPC_TALK_RADIUS * cache.game_map.tile_size)
-        if actor is None:
+        if actor is None or actor.def_index >= len(cache.game_map.npc_defs):
             self._talk_hint = ""
             return
         npc = cache.game_map.npc_defs[actor.def_index]
-        self._talk_hint = f"[E] {npc.name or 'NPC'}와 대화"
+        self._talk_hint = f"[E] {npc.name or 'NPC'}{_wa(npc.name or 'NPC')} 대화"
 
     def _toggle_action(self, action_id: str) -> None:
         if action_id not in self._action_frames:
@@ -1198,6 +1281,16 @@ def _default_talk_lines(npc: MapNpcDef) -> list[str]:
     if behavior == BEHAVIOR_IDLE:
         return [f"{name}: 여기서 자리를 지키고 있어요.", "(대화를 마칩니다.)"]
     return [f"{name}: 안녕하세요!", "주변을 둘러보는 중이에요.", "(대화를 마칩니다.)"]
+
+
+def _wa(name: str) -> str:
+    text = (name or "").strip()
+    if not text:
+        return "와"
+    code = ord(text[-1])
+    if 0xAC00 <= code <= 0xD7A3:
+        return "과" if (code - 0xAC00) % 28 else "와"
+    return "와"
 
 
 def _held_names(held: set[int]) -> set[str]:

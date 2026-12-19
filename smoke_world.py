@@ -61,6 +61,19 @@ def main() -> int:
     window._canvas._tick()
     sprite, _phase = window._canvas._current_sprite()
     assert sprite is not None
+    window._canvas._jump_time = None
+    if game_map.npc_placements:
+        placed = game_map.npc_placements[0]
+        size = game_map.tile_size
+        window._canvas._position.setX((placed.x + 0.5) * size)
+        window._canvas._position.setY((placed.y + 1.4) * size)
+        assert window._canvas._dialogue_actor() is not None
+        window._canvas._interact()
+        assert window._canvas._talk is not None
+        assert window._canvas._talk.lines[0] == "smoke"
+        window._canvas._interact()
+        window._canvas._interact()
+        assert window._canvas._talk is None
     window.close()
 
     main_window = MainWindow(AppConfig())

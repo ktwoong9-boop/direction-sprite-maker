@@ -777,9 +777,15 @@ class WorldPanel(QWidget):
         uid = int(item.data(Qt.ItemDataRole.UserRole) or 0)
         lines = self.dialogue_edit.toPlainText().splitlines()
         self._world.set_dialogue(self._from_map, uid, lines)
-        self.append_log(
-            f"대사 저장: {self._from_map} uid {uid} ({len([line for line in lines if line.strip()])}줄)"
-        )
+        saved_count = len([line for line in lines if line.strip()])
+        if self._world.name.strip():
+            try:
+                save_world(self._world)
+                self._folder_name = self._world.name
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "월드", str(exc))
+                return
+        self.append_log(f"대사 저장: {self._from_map} uid {uid} ({saved_count}줄)")
 
     def _test_game(self) -> None:
         self._sync_world_from_form()
