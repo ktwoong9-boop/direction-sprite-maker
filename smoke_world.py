@@ -56,6 +56,11 @@ def main() -> int:
 
     window = GameWindow(loaded, world_name="__smoke_world__")
     assert window._canvas.current_map_name() == maps[0]
+    window._canvas.jump()
+    assert window._canvas._jump_time == 0.0
+    window._canvas._tick()
+    sprite, _phase = window._canvas._current_sprite()
+    assert sprite is not None
     window.close()
 
     main_window = MainWindow(AppConfig())

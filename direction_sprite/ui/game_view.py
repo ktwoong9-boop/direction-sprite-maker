@@ -311,7 +311,7 @@ class GameCanvas(QWidget):
             self._interact()
             return
         if key == Qt.Key.Key_Space:
-            self._jump()
+            self.jump()
             return
         if key == Qt.Key.Key_A:
             self._play_attack("attack")
@@ -878,7 +878,7 @@ class GameCanvas(QWidget):
             self._facing = "S"
         self.update()
 
-    def _jump(self) -> None:
+    def jump(self) -> None:
         if self._jump_time is not None or self._combat_time is not None or not self._idle:
             return
         self._jump_time = 0.0
@@ -905,7 +905,10 @@ class GameCanvas(QWidget):
             phase = self._combat_phase()
             return self._combat_clips()[combat_code][phase], phase
         if self._jump_time is not None and self._facing in self._jump:
-            return self._jump[self._facing][self._jump_phase()], self._jump_phase()
+            frames = self._jump[self._facing]
+            if frames:
+                phase = min(self._jump_phase(), len(frames) - 1)
+                return frames[phase], phase
         if self._emote and self._emote in self._action_frames and not self._moving:
             frames = self._action_frames[self._emote]
             phase = int(self._emote_time * 8) % len(frames)
