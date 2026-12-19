@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import QApplication
 
 from direction_sprite.config import AppConfig
 from direction_sprite.library import list_characters
+from direction_sprite.ui.dialogue_dialog import DialogueEditorDialog
 from direction_sprite.ui.game_view import GameWindow, _bake_map, render_map_overview
 from direction_sprite.ui.main_window import MainWindow
 from direction_sprite.world import (
@@ -179,11 +180,66 @@ def main() -> int:
         assert window._canvas._talk.line() == "오른쪽 길로 가자."
         window._canvas._advance_talk()
         assert window._canvas._talk is None
+        world.set_dialogue_script(
+            maps[0],
+            game_map.npc_placements[0].uid,
+            [
+                DialogueBeat(
+                    SPEAKER_HERO,
+                    "",
+                    choice=True,
+                    branches=[
+                        DialogueBranch("왼쪽", [DialogueBeat(SPEAKER_NPC, "왼쪽 길로 가자.")]),
+                        DialogueBranch("오른쪽", [DialogueBeat(SPEAKER_NPC, "오른쪽 길로 가자.")]),
+                    ],
+                ),
+                DialogueBeat(SPEAKER_NPC, "같이 가자."),
+            ],
+        )
+        save_world(world)
+        loaded = load_world("__smoke_world__")
+        window.close()
+        window = GameWindow(loaded, world_name="__smoke_world__")
+        window._canvas._position.setX((placed.x + 0.5) * size)
+        window._canvas._position.setY((placed.y + 1.4) * size)
+        window._canvas._interact()
+        window._canvas._talk.choice_index = 0
+        window._canvas._advance_talk()
+        assert window._canvas._talk.line() == "왼쪽 길로 가자."
+        window._canvas._advance_talk()
+        assert window._canvas._talk.line() == "같이 가자."
+        window._canvas._talk = None
+        window._canvas._interact()
+        window._canvas._talk.choice_index = 1
+        window._canvas._advance_talk()
+        assert window._canvas._talk.line() == "오른쪽 길로 가자."
+        window._canvas._advance_talk()
+        assert window._canvas._talk.line() == "같이 가자."
     window.close()
 
     main_window = MainWindow(AppConfig())
     tabs = [main_window.tabs.tabText(index) for index in range(main_window.tabs.count())]
     assert tabs == ["시트", "NPC", "타일셋", "구조물", "맵", "월드맵", "필드"], tabs
+    assert hasattr(main_window.world_panel, "open_dialogue_button")
+    dialog = DialogueEditorDialog(
+        "스모크",
+        [
+            DialogueBeat(
+                SPEAKER_HERO,
+                "",
+                choice=True,
+                branches=[
+                    DialogueBranch("왼쪽", [DialogueBeat(SPEAKER_NPC, "왼쪽")]),
+                    DialogueBranch("오른쪽", [DialogueBeat(SPEAKER_NPC, "오른쪽")]),
+                ],
+            )
+        ],
+    )
+    dialog.show()
+    app.processEvents()
+    assert dialog.flow.scene().items()
+    dialog.mark_clean()
+    dialog.close()
 
     delete_world("__smoke_world__")
     assert "__smoke_world__" not in list_worlds()

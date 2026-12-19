@@ -193,24 +193,64 @@ def nodes_from_script(beats: list[DialogueBeat]) -> tuple[str, list[DialogueNode
     nodes: list[DialogueNode] = []
     counter = 0
 
+    def exits(start_id: str) -> tuple[list[DialogueNode], list[DialogueChoice]]:
+        lookup = {node.id: node for node in nodes}
+        end_nodes: list[DialogueNode] = []
+        end_choices: list[DialogueChoice] = []
+        seen: set[str] = set()
+        stack = [start_id]
+        while stack:
+            node_id = stack.pop()
+            if not node_id or node_id in seen or node_id not in lookup:
+                continue
+            seen.add(node_id)
+            node = lookup[node_id]
+            if node.choices:
+                for choice in node.choices:
+                    if choice.next_id:
+                        stack.append(choice.next_id)
+                    else:
+                        end_choices.append(choice)
+            elif node.next_id:
+                stack.append(node.next_id)
+            else:
+                end_nodes.append(node)
+        return end_nodes, end_choices
+
     def compile_list(items: list[DialogueBeat]) -> str:
         nonlocal counter
         start = ""
-        previous: DialogueNode | None = None
+        open_nodes: list[DialogueNode] = []
+        open_choices: list[DialogueChoice] = []
         for beat in items:
             counter += 1
             node = DialogueNode(id=f"n{counter}", text=beat.text, speaker=beat.speaker)
             nodes.append(node)
             if not start:
                 start = node.id
-            if previous is not None and not previous.choices:
-                previous.next_id = node.id
+            for previous in open_nodes:
+                if not previous.next_id:
+                    previous.next_id = node.id
+            for choice in open_choices:
+                if not choice.next_id:
+                    choice.next_id = node.id
+            open_nodes = []
+            open_choices = []
             if beat.branches:
                 node.next_id = ""
                 for branch in beat.branches:
-                    next_id = compile_list(branch.beats) if branch.beats else ""
-                    node.choices.append(DialogueChoice(text=branch.text, next_id=next_id))
-            previous = node
+                    if branch.beats:
+                        next_id = compile_list(branch.beats)
+                        node.choices.append(DialogueChoice(text=branch.text, next_id=next_id))
+                        branch_nodes, branch_choices = exits(next_id)
+                        open_nodes.extend(branch_nodes)
+                        open_choices.extend(branch_choices)
+                    else:
+                        choice = DialogueChoice(text=branch.text, next_id="")
+                        node.choices.append(choice)
+                        open_choices.append(choice)
+            else:
+                open_nodes = [node]
         return start
 
     start = compile_list(cleaned)

@@ -621,7 +621,7 @@ class GameCanvas(QWidget):
         body.setBold(False)
         body.setPointSize(11)
         painter.setFont(body)
-        line = talk.line()
+        line = talk.line() or ("어떻게 답할까요?" if talk.choices() else "")
         text_bottom = box.bottom() - 12 - (choice_count * 22)
         painter.drawText(
             QRectF(text_left, box.top() + 40, box.right() - text_left - 16, max(24.0, text_bottom - (box.top() + 40))),
