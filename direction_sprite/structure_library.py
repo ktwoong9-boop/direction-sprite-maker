@@ -17,6 +17,7 @@ from direction_sprite.structure import (
     clamp_picture,
     picture_tiles,
     resolve_blocked,
+    stabilize_structure_frames,
     tighten_frames,
 )
 
@@ -152,6 +153,8 @@ def load_saved_structure(name: str) -> SavedStructure:
     if picture_width <= 0 or picture_height <= 0:
         frames = align_structure_frames(frames)
         picture_width = picture_height = 0.0
+    elif len(frames) > 1:
+        frames = stabilize_structure_frames(frames)
     width_tiles = int(data.get("width_tiles") or 1)
     height_tiles = int(data.get("height_tiles") or 1)
     block_mode = str(data.get("block_mode") or BLOCK_BASE)

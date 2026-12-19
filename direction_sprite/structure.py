@@ -8,6 +8,7 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 from direction_sprite.config import AppConfig
@@ -295,6 +296,8 @@ def align_structure_frames(frames: list[Image.Image]) -> list[Image.Image]:
     """
     if not frames:
         return []
+    if len(frames) > 1:
+        return stabilize_structure_frames(frames)
     box = frames[0].size
     crops: list[Image.Image | None] = []
     for frame in frames:
@@ -388,28 +391,126 @@ def frames_from_sheet(sheet: Image.Image, settings: StructureSettings) -> list[I
 
 
 def tighten_frames(frames: list[Image.Image]) -> list[Image.Image]:
-    """Trim every frame to the object and share one canvas.
+    """Trim frames onto one canvas without letting motion shift the solid body.
 
-    Scale is locked to the object's base width, not the outer silhouette height,
-    so a taller flame or branch only adds empty room on the shared canvas instead
-    of shrinking the whole prop. Placement is bottom-aligned and base-anchored.
+    A single frame is cropped to the object. Several frames keep their shared
+    placement and are registered to the first frame, because cropping each
+    silhouette and bottom-aligning it moves pillars, trunks, and bases whenever
+    glow, leaves, or flames change the outline.
     """
-    crops: list[Image.Image] = []
-    for frame in frames:
-        image = frame.convert("RGBA")
-        bbox = image.getbbox()
-        if bbox is not None:
-            crops.append(image.crop(bbox))
-    if not crops:
-        return [frame.convert("RGBA") for frame in frames]
-    fitted = _fit_structure_crops(crops)
-    canvas_w, canvas_h, center, anchors = _structure_canvas(fitted)
-    result: list[Image.Image] = []
-    for crop, anchor in zip(fitted, anchors):
-        canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
-        place_rgba(canvas, crop, (center - anchor, canvas_h - crop.height))
-        result.append(canvas)
-    return result
+    images = [frame.convert("RGBA") for frame in frames]
+    if not images:
+        return []
+    if len(images) == 1:
+        bbox = images[0].getbbox()
+        return [images[0] if bbox is None else images[0].crop(bbox)]
+    return stabilize_structure_frames(images)
+
+
+def stabilize_structure_frames(frames: list[Image.Image]) -> list[Image.Image]:
+    """Shift later frames so the unmoving body matches the first frame."""
+    images = [frame.convert("RGBA") for frame in frames]
+    if len(images) <= 1:
+        return tighten_frames(images)
+    canvas_w = max(image.width for image in images)
+    canvas_h = max(image.height for image in images)
+    placed = [_paste_on_canvas(image, canvas_w, canvas_h) for image in images]
+    shifts = [(0, 0)]
+    for image in placed[1:]:
+        shifts.append(_accepted_shift(placed[0], image))
+    pad_left = max(0, max(-dx for dx, _dy in shifts))
+    pad_top = max(0, max(-dy for _dx, dy in shifts))
+    pad_right = max(0, max(dx for dx, _dy in shifts))
+    pad_bottom = max(0, max(dy for _dx, dy in shifts))
+    out_w = canvas_w + pad_left + pad_right
+    out_h = canvas_h + pad_top + pad_bottom
+    registered: list[Image.Image] = []
+    for image, (dx, dy) in zip(placed, shifts):
+        canvas = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+        place_rgba(canvas, image, (pad_left + dx, pad_top + dy))
+        registered.append(canvas)
+    return _shared_crop(registered)
+
+
+def _paste_on_canvas(image: Image.Image, width: int, height: int) -> Image.Image:
+    if image.size == (width, height):
+        return image
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    place_rgba(canvas, image, (0, 0))
+    return canvas
+
+
+def _shared_crop(frames: list[Image.Image]) -> list[Image.Image]:
+    boxes = [frame.getbbox() for frame in frames]
+    present = [box for box in boxes if box is not None]
+    if not present:
+        return frames
+    left = min(box[0] for box in present)
+    top = min(box[1] for box in present)
+    right = max(box[2] for box in present)
+    bottom = max(box[3] for box in present)
+    return [frame.crop((left, top, right, bottom)) for frame in frames]
+
+
+def _accepted_shift(reference: Image.Image, frame: Image.Image) -> tuple[int, int]:
+    radius = max(24, min(reference.width, reference.height) // 6)
+    dx, dy, score, zero = _best_body_shift(reference, frame, radius)
+    gain = score - zero
+    if (dx == 0 and dy == 0) or gain < 0.008:
+        return 0, 0
+    # A body that already matches should not jump for a one-pixel leaf or spark.
+    if zero >= 0.55 and gain < 0.035:
+        return 0, 0
+    return dx, dy
+
+
+def _best_body_shift(
+    reference: Image.Image, frame: Image.Image, radius: int
+) -> tuple[int, int, float, float]:
+    ref = np.asarray(reference.convert("RGBA"))
+    mov = np.asarray(frame.convert("RGBA"))
+    step = max(1, int(np.ceil(max(ref.shape[0], ref.shape[1]) / 160)))
+    ref_s = ref[::step, ::step]
+    mov_s = mov[::step, ::step]
+    rad = max(1, int(np.ceil(radius / step)))
+    best_dx, best_dy, best_score = 0, 0, -1.0
+    for dy in range(-rad, rad + 1):
+        for dx in range(-rad, rad + 1):
+            score = _overlap_score(ref_s, mov_s, dx, dy)
+            if score > best_score:
+                best_dx, best_dy, best_score = dx, dy, score
+    guess_x, guess_y = best_dx * step, best_dy * step
+    refined = (guess_x, guess_y, -1.0)
+    for dy in range(guess_y - step, guess_y + step + 1):
+        for dx in range(guess_x - step, guess_x + step + 1):
+            if abs(dx) > radius or abs(dy) > radius:
+                continue
+            score = _overlap_score(ref, mov, dx, dy)
+            if score > refined[2]:
+                refined = (dx, dy, score)
+    zero = _overlap_score(ref, mov, 0, 0)
+    return refined[0], refined[1], refined[2], zero
+
+
+def _overlap_score(ref: np.ndarray, mov: np.ndarray, dx: int, dy: int) -> float:
+    """Share of the reference body that lands on a similar pixel after the shift."""
+    rh, rw = ref.shape[:2]
+    mh, mw = mov.shape[:2]
+    x0 = max(0, dx)
+    y0 = max(0, dy)
+    x1 = min(rw, mw + dx)
+    y1 = min(rh, mh + dy)
+    if x1 <= x0 or y1 <= y0:
+        return -1.0
+    piece_r = ref[y0:y1, x0:x1]
+    piece_m = mov[y0 - dy : y1 - dy, x0 - dx : x1 - dx]
+    both = (piece_r[:, :, 3] >= 40) & (piece_m[:, :, 3] >= 40)
+    if not np.any(both):
+        return 0.0
+    diff = np.abs(piece_r[:, :, :3].astype(np.int16) - piece_m[:, :, :3].astype(np.int16)).sum(axis=2)
+    similar = both & (diff <= 54)
+    opaque = max(1, int((ref[:, :, 3] >= 40).sum()))
+    return float(similar.sum()) / opaque
 
 
 def _fit_structure_crops(crops: list[Image.Image]) -> list[Image.Image]:

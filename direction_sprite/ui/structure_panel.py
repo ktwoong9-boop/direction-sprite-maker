@@ -42,6 +42,7 @@ from direction_sprite.structure import (
     picture_tiles,
     remap_blocked,
     resolve_blocked,
+    stabilize_structure_frames,
     tighten_frames,
     visible_tiles,
 )
@@ -107,6 +108,7 @@ class StructurePanel(QWidget):
         self.generate_button.setEnabled(not busy)
         self.save_button.setEnabled(not busy and bool(self._frames))
         self.reset_button.setEnabled(not busy)
+        self.correct_button.setEnabled(not busy and len(self._frames) > 1)
 
     def show_result(
         self,
@@ -127,6 +129,7 @@ class StructurePanel(QWidget):
         self._settings = settings
         self._frame_index = 0
         self.save_button.setEnabled(bool(frames))
+        self.correct_button.setEnabled(len(self._frames) > 1)
         if not self.save_name.text().strip():
             self.save_name.setText(settings.subject[:40])
         self._picture_linked = False
@@ -353,6 +356,14 @@ class StructurePanel(QWidget):
         save_row.addWidget(self.save_name, 1)
         save_row.addWidget(self.save_button)
         layout.addLayout(save_row)
+        self.correct_button = QPushButton("흔들림 보정")
+        self.correct_button.setEnabled(False)
+        self.correct_button.setToolTip(
+            "장면마다 기둥·밑동처럼 고정된 몸이 밀린 그림을 첫 장면 기준으로 맞춥니다. "
+            "저장하면 보관함에 남고, 맵에서 이 구조물을 다시 불러오면 놓인 복사본도 바뀝니다."
+        )
+        self.correct_button.clicked.connect(self._correct_shake)
+        layout.addWidget(self.correct_button)
         recent_row = QHBoxLayout()
         self.recent_combo = QComboBox()
         self.recent_button = QPushButton("최근 구조물 열기")
@@ -434,6 +445,7 @@ class StructurePanel(QWidget):
             widget.blockSignals(False)
         self.block_grid.set_mask(1, 2, default_blocked(1, 2, "base"))
         self.save_button.setEnabled(False)
+        self.correct_button.setEnabled(False)
         self.preview.set_frame(None)
         self.status_label.setText("새 구조물을 만들 준비가 되었습니다. 이름과 칸 수를 정한 뒤 생성하세요.")
         self._refresh_size()
@@ -572,6 +584,19 @@ class StructurePanel(QWidget):
         self.reload_library()
         self.append_log(f"구조물 삭제: {name}")
         self.status_label.setText(f"'{name}' 을 삭제했습니다. 이미 맵에 놓인 복사본은 그대로입니다.")
+
+    def _correct_shake(self) -> None:
+        if len(self._frames) < 2:
+            QMessageBox.information(self, "흔들림 보정", "장면이 여러 장인 구조물만 보정할 수 있습니다.")
+            return
+        self._frames = stabilize_structure_frames(self._frames)
+        self._pixmaps = [_pixmap(image) for image in self._frames]
+        self._frame_index = 0
+        self._refresh_size()
+        self._show_frame()
+        self.save_button.setEnabled(True)
+        self.status_label.setText("흔들림을 보정했습니다. 저장하면 보관함에 남습니다.")
+        self.append_log("구조물 흔들림 보정")
 
     def _save(self) -> None:
         if not self._frames:
