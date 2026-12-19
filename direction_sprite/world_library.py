@@ -72,6 +72,58 @@ def load_world(name: str) -> WorldData:
     return world
 
 
+def worlds_using_map(map_name: str) -> list[str]:
+    target = map_name.strip()
+    if not target:
+        return []
+    found: list[str] = []
+    for name in list_worlds():
+        try:
+            world = load_world(name)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if target in world.maps_used():
+            found.append(name)
+    return found
+
+
+def snapshot_worlds(names: list[str]) -> dict[str, bytes]:
+    snapshots: dict[str, bytes] = {}
+    for name in names:
+        folder = _folder_for(name.strip())
+        if folder is None:
+            continue
+        path = folder / "world.json"
+        if path.is_file():
+            snapshots[name] = path.read_bytes()
+    return snapshots
+
+
+def restore_world_snapshots(snapshots: dict[str, bytes]) -> None:
+    for name, payload in snapshots.items():
+        folder = _folder_for(name.strip())
+        if folder is None:
+            continue
+        (folder / "world.json").write_bytes(payload)
+
+
+def detach_map_from_worlds(map_name: str) -> list[str]:
+    """Drop one map from every saved world before that map folder is deleted."""
+    names = worlds_using_map(map_name)
+    snapshots = snapshot_worlds(names)
+    updated: list[str] = []
+    try:
+        for name in names:
+            world = load_world(name)
+            world.drop_map(map_name)
+            save_world(world)
+            updated.append(name)
+    except (OSError, ValueError, json.JSONDecodeError):
+        restore_world_snapshots(snapshots)
+        raise
+    return updated
+
+
 def delete_world(name: str) -> None:
     folder = _folder_for(name.strip())
     if folder is None:

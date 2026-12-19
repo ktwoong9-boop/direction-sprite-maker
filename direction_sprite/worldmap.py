@@ -831,6 +831,14 @@ def map_exists(name: str) -> bool:
     return _folder_for(name.strip()) is not None
 
 
+def delete_map(name: str) -> None:
+    folder = _folder_for(name.strip())
+    if folder is None:
+        raise ValueError("저장한 맵을 찾지 못했습니다.")
+    _require_inside(folder)
+    shutil.rmtree(folder)
+
+
 def maps_dir() -> Path:
     MAPS_DIR.mkdir(parents=True, exist_ok=True)
     return MAPS_DIR

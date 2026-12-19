@@ -39,10 +39,17 @@ from direction_sprite.worldmap import (
     DEFAULT_HEIGHT,
     DEFAULT_WIDTH,
     GameMap,
+    delete_map,
     list_maps,
     load_map,
     map_exists,
     save_map,
+)
+from direction_sprite.world_library import (
+    detach_map_from_worlds,
+    restore_world_snapshots,
+    snapshot_worlds,
+    worlds_using_map,
 )
 
 BRUSHES = (
@@ -544,6 +551,7 @@ class MapCanvas(QWidget):
 class MapEditor(QWidget):
     test_requested = pyqtSignal(object)
     saved = pyqtSignal(str)
+    deleted = pyqtSignal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -747,6 +755,8 @@ class MapEditor(QWidget):
         self.map_combo = QComboBox()
         self.open_button = QPushButton("맵 열기")
         self.open_button.clicked.connect(self._open_saved)
+        self.delete_map_button = QPushButton("삭제")
+        self.delete_map_button.clicked.connect(self._delete_saved)
         self.new_map_button = QPushButton("새 맵")
         self.new_map_button.clicked.connect(self._new_map)
         self.reset_loaded_button = QPushButton("불러온 것 비우기")
@@ -771,7 +781,10 @@ class MapEditor(QWidget):
         self.test_button = QPushButton("필드에서 시험")
         self.test_button.clicked.connect(self._test)
         file_layout.addWidget(self.map_combo, 0, 0)
-        file_layout.addWidget(self.open_button, 0, 1)
+        open_row = QHBoxLayout()
+        open_row.addWidget(self.open_button)
+        open_row.addWidget(self.delete_map_button)
+        file_layout.addLayout(open_row, 0, 1)
         file_layout.addWidget(self.new_map_button, 1, 0)
         file_layout.addWidget(self.reset_loaded_button, 1, 1)
         file_layout.addLayout(size_row, 2, 0, 1, 2)
@@ -1017,6 +1030,48 @@ class MapEditor(QWidget):
         if game_map is None:
             return False
         return bool(game_map.terrains or game_map.props or game_map.npc_defs or any(game_map.corners))
+
+    def _delete_saved(self) -> None:
+        name = str(self.map_combo.currentData() or "")
+        if not name:
+            return
+        worlds = worlds_using_map(name)
+        message = f"'{name}' 맵을 삭제할까요?"
+        if worlds:
+            linked = ", ".join(worlds)
+            message += (
+                f"\n\n이 맵은 월드 {linked}에 쓰입니다. "
+                "삭제하면 그 월드의 이동 연결, NPC 대화, 맵 음악, 메인 맵 지정이 함께 빠집니다."
+            )
+        answer = QMessageBox.question(self, "맵 삭제", message)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        snapshots = snapshot_worlds(worlds)
+        try:
+            detach_map_from_worlds(name)
+            delete_map(name)
+        except (OSError, ValueError) as exc:
+            try:
+                restore_world_snapshots(snapshots)
+            except OSError:
+                pass
+            QMessageBox.warning(self, "맵 삭제", str(exc))
+            return
+        if self._map is not None and self._map.name.strip() == name:
+            width, height = self.map_size()
+            self.set_game_map(
+                GameMap(
+                    name="",
+                    width=width,
+                    height=height,
+                    start_x=width // 2,
+                    start_y=height // 2,
+                )
+            )
+            self.name_edit.clear()
+            self.summary.setText(f"'{name}' 맵을 삭제했습니다.")
+        self._reload_maps()
+        self.deleted.emit(name)
 
     def _open_saved(self) -> None:
         name = str(self.map_combo.currentData() or "")
@@ -1376,8 +1431,10 @@ class MapEditor(QWidget):
         if not names:
             self.map_combo.addItem("저장된 맵 없음", "")
             self.open_button.setEnabled(False)
+            self.delete_map_button.setEnabled(False)
         else:
             self.open_button.setEnabled(True)
+            self.delete_map_button.setEnabled(True)
             for name in names:
                 self.map_combo.addItem(name, name)
             index = self.map_combo.findData(current)

@@ -604,6 +604,21 @@ class WorldData:
                 )
             ]
 
+    def drop_map(self, map_name: str) -> None:
+        """Remove transfers, dialogue, music, and the main-map mark for one map."""
+        name = map_name.strip()
+        if not name:
+            return
+        if self.main_map.strip() == name:
+            self.main_map = ""
+        self.transfers = [
+            item
+            for item in self.transfers
+            if item.from_map.strip() != name and item.to_map.strip() != name
+        ]
+        self.dialogues = [item for item in self.dialogues if item.map_name.strip() != name]
+        self.map_music.pop(name, None)
+
     def linked_maps(self, map_name: str) -> list[str]:
         names = {
             item.to_map

@@ -401,6 +401,7 @@ class MainWindow(QMainWindow):
         self.map_editor = MapEditor()
         self.map_editor.test_requested.connect(self._test_map)
         self.map_editor.saved.connect(self._on_map_saved)
+        self.map_editor.deleted.connect(self._on_map_deleted)
         self.tabs.addTab(self.map_editor, "맵")
         self.world_panel = WorldPanel()
         self.tabs.addTab(self.world_panel, "월드맵")
@@ -1640,6 +1641,12 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.field_page)
         self.field_view.setFocus()
         self.statusBar().showMessage("필드에서 맵을 시험합니다. 막힌 칸은 지나가지 못합니다.")
+
+    def _on_map_deleted(self, name: str) -> None:
+        self._reload_map_list()
+        if hasattr(self, "world_panel"):
+            self.world_panel.note_map_deleted(name)
+        self.statusBar().showMessage(f"맵 삭제: {name}")
 
     def _on_map_saved(self, name: str) -> None:
         self._reload_map_list(name)

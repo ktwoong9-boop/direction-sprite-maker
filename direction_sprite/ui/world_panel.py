@@ -402,6 +402,17 @@ class WorldPanel(QWidget):
         if self._lists_ready:
             self.reload_lists()
 
+    def note_map_deleted(self, name: str) -> None:
+        self._maps.pop(name, None)
+        self._world.drop_map(name)
+        if self._from_map == name:
+            self._from_map = ""
+        if self._to_map == name:
+            self._to_map = ""
+        if self._lists_ready:
+            self.reload_lists()
+        self.append_log(f"맵 삭제: {name}")
+
     def reload_lists(self) -> None:
         self._lists_ready = True
         maps = list_maps()
@@ -410,6 +421,13 @@ class WorldPanel(QWidget):
         current_hero = str(self.hero_combo.currentData() or self._world.protagonist)
         current_from = self._from_map or current_main
         current_to = self._to_map
+        known_maps = set(maps)
+        if current_main not in known_maps:
+            current_main = self._world.main_map if self._world.main_map in known_maps else ""
+        if current_from not in known_maps:
+            current_from = current_main
+        if current_to not in known_maps:
+            current_to = ""
 
         self.main_map_combo.blockSignals(True)
         self.main_map_combo.clear()
