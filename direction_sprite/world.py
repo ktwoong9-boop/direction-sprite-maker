@@ -47,12 +47,123 @@ class MapTransfer:
 
 
 @dataclass
+class DialogueChoice:
+    """One player answer that continues to another dialogue node."""
+
+    text: str
+    next_id: str = ""
+
+
+@dataclass
+class DialogueNode:
+    """One spoken beat. Choices branch; otherwise `next_id` continues or ends."""
+
+    id: str
+    text: str
+    next_id: str = ""
+    choices: list[DialogueChoice] = field(default_factory=list)
+
+
+@dataclass
 class NpcDialogue:
-    """Lines for one placed NPC on a map (keyed by placement uid)."""
+    """Dialogue graph for one placed NPC on a map (keyed by placement uid)."""
 
     map_name: str
     placement_uid: int
     lines: list[str] = field(default_factory=list)
+    start: str = ""
+    nodes: list[DialogueNode] = field(default_factory=list)
+
+    def node_map(self) -> dict[str, DialogueNode]:
+        return {node.id: node for node in self.nodes if node.id}
+
+    def spoken_lines(self) -> list[str]:
+        if self.nodes:
+            return [node.text for node in self.nodes if node.text.strip()]
+        return [line for line in self.lines if line.strip()]
+
+    def start_node(self) -> DialogueNode | None:
+        lookup = self.node_map()
+        if self.start and self.start in lookup:
+            return lookup[self.start]
+        return self.nodes[0] if self.nodes else None
+
+
+def nodes_from_lines(lines: list[str]) -> tuple[str, list[DialogueNode]]:
+    """Turn a linear script into nodes that Space can walk in order."""
+    cleaned = [line.strip() for line in lines if line.strip()]
+    nodes: list[DialogueNode] = []
+    for index, line in enumerate(cleaned):
+        node_id = f"n{index + 1}"
+        next_id = f"n{index + 2}" if index + 1 < len(cleaned) else ""
+        nodes.append(DialogueNode(id=node_id, text=line, next_id=next_id))
+    start = nodes[0].id if nodes else ""
+    return start, nodes
+
+
+def dialogue_from_json(item: dict) -> NpcDialogue:
+    lines = [str(line) for line in item.get("lines") or [] if str(line).strip()]
+    nodes: list[DialogueNode] = []
+    for raw in item.get("nodes") or []:
+        if not isinstance(raw, dict):
+            continue
+        node_id = str(raw.get("id") or "").strip()
+        if not node_id:
+            continue
+        choices = []
+        for choice in raw.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            text = str(choice.get("text") or "").strip()
+            if not text:
+                continue
+            choices.append(DialogueChoice(text=text, next_id=str(choice.get("next") or "").strip()))
+        nodes.append(
+            DialogueNode(
+                id=node_id,
+                text=str(raw.get("text") or "").strip(),
+                next_id=str(raw.get("next") or "").strip(),
+                choices=choices,
+            )
+        )
+    start = str(item.get("start") or "").strip()
+    if not nodes and lines:
+        start, nodes = nodes_from_lines(lines)
+    if nodes and start not in {node.id for node in nodes}:
+        start = nodes[0].id
+    if not lines:
+        lines = [node.text for node in nodes if node.text.strip()]
+    return NpcDialogue(
+        map_name=str(item.get("map") or ""),
+        placement_uid=int(item.get("uid") or 0),
+        lines=lines,
+        start=start,
+        nodes=nodes,
+    )
+
+
+def dialogue_to_json(item: NpcDialogue) -> dict[str, object]:
+    start = item.start
+    nodes = list(item.nodes)
+    if not nodes and item.lines:
+        start, nodes = nodes_from_lines(item.lines)
+    payload: dict[str, object] = {
+        "map": item.map_name,
+        "uid": item.placement_uid,
+        "lines": item.spoken_lines(),
+    }
+    if nodes:
+        payload["start"] = start or nodes[0].id
+        payload["nodes"] = [
+            {
+                "id": node.id,
+                "text": node.text,
+                "next": node.next_id,
+                "choices": [{"text": choice.text, "next": choice.next_id} for choice in node.choices],
+            }
+            for node in nodes
+        ]
+    return payload
 
 
 @dataclass
@@ -129,21 +240,67 @@ class WorldData:
         }
         return sorted(names)
 
-    def dialogue_for(self, map_name: str, placement_uid: int) -> list[str]:
+    def dialogue_entry(self, map_name: str, placement_uid: int) -> NpcDialogue | None:
         for item in self.dialogues:
             if item.map_name == map_name and item.placement_uid == placement_uid:
-                return list(item.lines)
-        return []
+                return item
+        return None
+
+    def dialogue_for(self, map_name: str, placement_uid: int) -> list[str]:
+        item = self.dialogue_entry(map_name, placement_uid)
+        return item.spoken_lines() if item is not None else []
 
     def set_dialogue(self, map_name: str, placement_uid: int, lines: list[str]) -> None:
         cleaned = [line.strip() for line in lines if line.strip()]
+        start, nodes = nodes_from_lines(cleaned)
+        self.set_dialogue_graph(map_name, placement_uid, start, nodes)
+
+    def set_dialogue_graph(
+        self,
+        map_name: str,
+        placement_uid: int,
+        start: str,
+        nodes: list[DialogueNode],
+    ) -> None:
+        cleaned_nodes: list[DialogueNode] = []
+        seen: set[str] = set()
+        for node in nodes:
+            node_id = node.id.strip()
+            text = node.text.strip()
+            if not node_id or node_id in seen or not text:
+                continue
+            seen.add(node_id)
+            choices = [
+                DialogueChoice(text=choice.text.strip(), next_id=choice.next_id.strip())
+                for choice in node.choices
+                if choice.text.strip()
+            ]
+            cleaned_nodes.append(
+                DialogueNode(
+                    id=node_id,
+                    text=text,
+                    next_id="" if choices else node.next_id.strip(),
+                    choices=choices,
+                )
+            )
         self.dialogues = [
             item
             for item in self.dialogues
             if not (item.map_name == map_name and item.placement_uid == placement_uid)
         ]
-        if cleaned:
-            self.dialogues.append(NpcDialogue(map_name, placement_uid, cleaned))
+        if not cleaned_nodes:
+            return
+        ids = {node.id for node in cleaned_nodes}
+        start_id = start.strip() if start.strip() in ids else cleaned_nodes[0].id
+        self.dialogues.append(
+            NpcDialogue(
+                map_name=map_name,
+                placement_uid=placement_uid,
+                lines=[node.text for node in cleaned_nodes],
+                start=start_id,
+                nodes=cleaned_nodes,
+            )
+        )
 
     def music_for(self, map_name: str) -> str:
         return str(self.map_music.get(map_name) or "").strip()
@@ -176,14 +333,7 @@ class WorldData:
                 }
                 for item in self.transfers
             ],
-            "dialogues": [
-                {
-                    "map": item.map_name,
-                    "uid": item.placement_uid,
-                    "lines": list(item.lines),
-                }
-                for item in self.dialogues
-            ],
+            "dialogues": [dialogue_to_json(item) for item in self.dialogues],
         }
 
     @classmethod
@@ -203,11 +353,7 @@ class WorldData:
             if isinstance(item, dict)
         ]
         dialogues = [
-            NpcDialogue(
-                map_name=str(item.get("map") or ""),
-                placement_uid=int(item.get("uid") or 0),
-                lines=[str(line) for line in item.get("lines") or [] if str(line).strip()],
-            )
+            dialogue_from_json(item)
             for item in data.get("dialogues") or []
             if isinstance(item, dict)
         ]

@@ -10,7 +10,7 @@ from direction_sprite.config import AppConfig
 from direction_sprite.library import list_characters
 from direction_sprite.ui.game_view import GameWindow, _bake_map, render_map_overview
 from direction_sprite.ui.main_window import MainWindow
-from direction_sprite.world import MapTransfer, WorldData
+from direction_sprite.world import DialogueChoice, DialogueNode, MapTransfer, WorldData
 from direction_sprite.world_library import delete_world, list_worlds, load_world, save_world
 from direction_sprite.worldmap import list_maps, load_map
 
@@ -70,9 +70,44 @@ def main() -> int:
         assert window._canvas._dialogue_actor() is not None
         window._canvas._interact()
         assert window._canvas._talk is not None
-        assert window._canvas._talk.lines[0] == "smoke"
+        assert window._canvas._talk.line() == "smoke"
         window._canvas._interact()
+        assert window._canvas._talk is not None
+        assert window._canvas._talk.line() == "line"
         window._canvas._interact()
+        assert window._canvas._talk is None
+        world.set_dialogue_graph(
+            maps[0],
+            game_map.npc_placements[0].uid,
+            "ask",
+            [
+                DialogueNode(
+                    id="ask",
+                    text="어디로 갈까?",
+                    choices=[
+                        DialogueChoice("왼쪽", "left"),
+                        DialogueChoice("오른쪽", "right"),
+                    ],
+                ),
+                DialogueNode(id="left", text="왼쪽이야.", next_id=""),
+                DialogueNode(id="right", text="오른쪽이야.", next_id=""),
+            ],
+        )
+        save_world(world)
+        loaded = load_world("__smoke_world__")
+        window.close()
+        window = GameWindow(loaded, world_name="__smoke_world__")
+        window._canvas._position.setX((placed.x + 0.5) * size)
+        window._canvas._position.setY((placed.y + 1.4) * size)
+        window._canvas._interact()
+        assert window._canvas._talk is not None
+        assert window._canvas._talk.line() == "어디로 갈까?"
+        assert len(window._canvas._talk.choices()) == 2
+        window._canvas._talk.choice_index = 1
+        window._canvas._advance_talk()
+        assert window._canvas._talk is not None
+        assert window._canvas._talk.line() == "오른쪽이야."
+        window._canvas._advance_talk()
         assert window._canvas._talk is None
     window.close()
 

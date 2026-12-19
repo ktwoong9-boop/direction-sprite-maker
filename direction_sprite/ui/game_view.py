@@ -29,7 +29,7 @@ from direction_sprite.npc import (
 )
 from direction_sprite.npc_library import make_dialogue_face
 from direction_sprite.walk import FOOT_PAD, combat_facing, match_motions, run_lifts
-from direction_sprite.world import WorldData
+from direction_sprite.world import DialogueNode, WorldData, nodes_from_lines
 from direction_sprite.world_library import resolve_music_path
 from direction_sprite.worldmap import GameMap, MapNpcDef, load_map
 
@@ -88,9 +88,21 @@ class _TalkState:
     def_index: int
     placement_uid: int
     name: str
-    lines: list[str]
-    line_index: int = 0
+    nodes: dict[str, DialogueNode]
+    node_id: str
     face: QPixmap | None = None
+    choice_index: int = 0
+
+    def current(self) -> DialogueNode | None:
+        return self.nodes.get(self.node_id)
+
+    def line(self) -> str:
+        node = self.current()
+        return node.text if node is not None else ""
+
+    def choices(self) -> list:
+        node = self.current()
+        return list(node.choices) if node is not None else []
 
 
 @dataclass
@@ -307,13 +319,16 @@ class GameCanvas(QWidget):
         if event.isAutoRepeat():
             return
         key = event.key()
+        if self._talk is not None:
+            self._talk_key(key)
+            return
         if key == Qt.Key.Key_E:
             self._interact()
             return
         if key == Qt.Key.Key_Space:
-            # Near an NPC that has saved dialogue, Space opens or advances talk.
+            # Near an NPC that has saved dialogue, Space opens talk.
             # Otherwise Space stays the jump key.
-            if self._talk is not None or self._dialogue_actor() is not None:
+            if self._dialogue_actor() is not None:
                 self._interact()
                 return
             self.jump()
@@ -367,7 +382,10 @@ class GameCanvas(QWidget):
         self._paint_talk_mark(painter, cache, origin_x, origin_y, size)
         controls = "방향키·W/D 이동 · 두 번: 달리기 · Space 점프/대화 · A 공격 · S 필살기 · 1~4 행동 · E 대화"
         if self._talk is not None:
-            controls = "Space·E: 다음 / 닫기"
+            if self._talk.choices():
+                controls = "↑↓ 선택 · 1~4 또는 Space 확정"
+            else:
+                controls = "Space·E: 다음 / 닫기"
         painter.setPen(QColor("#f2f2f2"))
         painter.drawText(
             12,
@@ -548,7 +566,8 @@ class GameCanvas(QWidget):
         if talk is None:
             return
         margin = 18
-        box_h = 128
+        choice_count = len(talk.choices())
+        box_h = 128 + (choice_count * 22 if choice_count else 0)
         box = QRectF(margin, self.height() - box_h - 28, self.width() - margin * 2, box_h)
         painter.setPen(QColor(255, 255, 255, 70))
         painter.setBrush(QColor(16, 18, 26, 150))
@@ -585,12 +604,29 @@ class GameCanvas(QWidget):
         body.setBold(False)
         body.setPointSize(11)
         painter.setFont(body)
-        line = talk.lines[talk.line_index] if talk.lines else ""
+        line = talk.line()
+        text_bottom = box.bottom() - 12 - (choice_count * 22)
         painter.drawText(
-            QRectF(text_left, box.top() + 40, box.right() - text_left - 16, box.height() - 54),
+            QRectF(text_left, box.top() + 40, box.right() - text_left - 16, max(24.0, text_bottom - (box.top() + 40))),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
             line,
         )
+        if choice_count:
+            choice_font = QFont(painter.font())
+            choice_font.setPointSize(11)
+            painter.setFont(choice_font)
+            for index, choice in enumerate(talk.choices()):
+                row = QRectF(text_left, text_bottom + index * 22, box.right() - text_left - 16, 20)
+                selected = index == talk.choice_index
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 40 if selected else 12))
+                painter.drawRoundedRect(row, 4, 4)
+                painter.setPen(QColor("#fff4c2" if selected else "#e8edf5"))
+                painter.drawText(
+                    row.adjusted(8, 0, -6, 0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    f"{index + 1}. {choice.text}",
+                )
 
     def _tick(self) -> None:
         now = time.perf_counter()
@@ -885,6 +921,64 @@ class GameCanvas(QWidget):
             return []
         return [line for line in self._world.dialogue_for(self._map_name, actor.placement_uid) if line.strip()]
 
+    def _talk_graph(self, actor: _NpcActor, fallback_lines: list[str]) -> tuple[dict[str, DialogueNode], str]:
+        entry = None if self._world is None else self._world.dialogue_entry(self._map_name, actor.placement_uid)
+        if entry is not None and entry.nodes:
+            start = entry.start_node()
+            return entry.node_map(), start.id if start is not None else entry.nodes[0].id
+        start_id, nodes = nodes_from_lines(fallback_lines)
+        return {node.id: node for node in nodes}, start_id
+
+    def _talk_key(self, key: int) -> None:
+        talk = self._talk
+        if talk is None:
+            return
+        choices = talk.choices()
+        if choices:
+            if key in (Qt.Key.Key_Up, Qt.Key.Key_W):
+                talk.choice_index = (talk.choice_index - 1) % len(choices)
+                self.update()
+                return
+            if key in (Qt.Key.Key_Down, Qt.Key.Key_S):
+                talk.choice_index = (talk.choice_index + 1) % len(choices)
+                self.update()
+                return
+            if Qt.Key.Key_1 <= key <= Qt.Key.Key_9:
+                index = key - Qt.Key.Key_1
+                if 0 <= index < len(choices):
+                    talk.choice_index = index
+                    self._advance_talk()
+                return
+        if key in (Qt.Key.Key_Space, Qt.Key.Key_E, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._advance_talk()
+
+    def _goto_talk_node(self, next_id: str) -> None:
+        talk = self._talk
+        if talk is None:
+            return
+        next_id = (next_id or "").strip()
+        if not next_id or next_id not in talk.nodes:
+            self._talk = None
+        else:
+            talk.node_id = next_id
+            talk.choice_index = 0
+        self.update()
+
+    def _advance_talk(self) -> None:
+        talk = self._talk
+        if talk is None:
+            return
+        node = talk.current()
+        if node is None:
+            self._talk = None
+            self.update()
+            return
+        if node.choices:
+            index = max(0, min(talk.choice_index, len(node.choices) - 1))
+            self._goto_talk_node(node.choices[index].next_id)
+            return
+        self._goto_talk_node(node.next_id)
+
     def _dialogue_actor(self) -> _NpcActor | None:
         cache = self._cache
         if cache is None:
@@ -906,10 +1000,7 @@ class GameCanvas(QWidget):
         if cache is None:
             return
         if self._talk is not None:
-            self._talk.line_index += 1
-            if self._talk.line_index >= len(self._talk.lines):
-                self._talk = None
-            self.update()
+            self._advance_talk()
             return
         actor = self._dialogue_actor()
         if actor is None:
@@ -918,12 +1009,16 @@ class GameCanvas(QWidget):
             return
         npc = cache.game_map.npc_defs[actor.def_index]
         lines = self._saved_dialogue(actor) or _default_talk_lines(npc)
+        nodes, start_id = self._talk_graph(actor, lines)
+        if not nodes or not start_id:
+            return
         face = cache.npc_faces[actor.def_index] if actor.def_index < len(cache.npc_faces) else None
         self._talk = _TalkState(
             def_index=actor.def_index,
             placement_uid=actor.placement_uid,
             name=npc.name or "NPC",
-            lines=lines,
+            nodes=nodes,
+            node_id=start_id,
             face=face,
         )
         facing = facing_code(self._position.x() - actor.x, self._position.y() - actor.y, 4)
