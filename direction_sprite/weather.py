@@ -80,7 +80,7 @@ def _paint_rain(painter: QPainter, rect: QRectF, clock: float) -> None:
 
 
 def _paint_sun(painter: QPainter, rect: QRectF, clock: float) -> None:
-    """Warm light from the upper left, with soft shafts that fade and drift slowly."""
+    """Warm light from the upper left, with soft fan shafts that fade and drift slowly."""
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setPen(Qt.PenStyle.NoPen)
     breath = 0.94 + 0.06 * math.sin(clock * 0.35)
@@ -99,46 +99,48 @@ def _paint_sun(painter: QPainter, rect: QRectF, clock: float) -> None:
     glow.setColorAt(1.0, QColor(255, 216, 168, 0))
     painter.fillRect(rect, glow)
 
-    drift = math.sin(clock * 0.16) * min(18.0, rect.width() * 0.025)
-    sway = math.sin(clock * 0.11) * min(10.0, rect.height() * 0.012)
-    for index, start in enumerate((0.10, 0.28, 0.46)):
-        _paint_sun_shaft(painter, rect, start, drift, sway, breath, index)
+    drift = math.sin(clock * 0.14) * min(10.0, rect.width() * 0.012)
+    fan = math.sin(clock * 0.11) * 0.035
+    origin_x = rect.left() - rect.width() * 0.03 + drift
+    origin_y = rect.top() - rect.height() * 0.05
+    for index, angle in enumerate((0.38, 0.62, 0.86, 1.12)):
+        _paint_sun_shaft(painter, rect, origin_x, origin_y, angle + fan, breath, index)
 
 
 def _paint_sun_shaft(
     painter: QPainter,
     rect: QRectF,
-    start: float,
-    drift: float,
-    sway: float,
+    origin_x: float,
+    origin_y: float,
+    angle: float,
     breath: float,
     index: int,
 ) -> None:
     width = rect.width()
     height = rect.height()
-    origin_x = rect.left() + width * start + drift
-    origin_y = rect.top() - height * 0.10
-    reach_x = width * (0.34 + index * 0.03)
-    reach_y = height * 1.12 + sway
-    length = math.hypot(reach_x, reach_y) or 1.0
-    perp_x = -reach_y / length
-    perp_y = reach_x / length
-    half = min(width, height) * (0.070 + index * 0.012)
+    reach = math.hypot(width, height) * 1.22
+    dir_x = math.cos(angle)
+    dir_y = math.sin(angle)
+    perp_x = -dir_y
+    perp_y = dir_x
+    half_near = min(width, height) * 0.016
+    half_far = min(width, height) * (0.070 + index * 0.006)
     steps = 8
-    peak = 40 - index * 5
+    peak = 34 - index * 3
     for step in range(steps):
         t0 = step / steps
         t1 = (step + 1) / steps
-        fade = (1.0 - t0) ** 1.15
-        alpha = int(peak * fade * breath)
+        emerge = min(1.0, t0 / 0.10)
+        fade = (1.0 - t0) ** 1.08
+        alpha = int(peak * emerge * fade * breath)
         if alpha <= 1:
             continue
-        x0 = origin_x + reach_x * t0
-        y0 = origin_y + reach_y * t0
-        x1 = origin_x + reach_x * t1
-        y1 = origin_y + reach_y * t1
-        spread0 = half * (0.62 + t0 * 0.85)
-        spread1 = half * (0.62 + t1 * 0.85)
+        x0 = origin_x + dir_x * reach * t0
+        y0 = origin_y + dir_y * reach * t0
+        x1 = origin_x + dir_x * reach * t1
+        y1 = origin_y + dir_y * reach * t1
+        spread0 = half_near + (half_far - half_near) * t0
+        spread1 = half_near + (half_far - half_near) * t1
         shaft = QPolygonF(
             [
                 QPointF(x0 + perp_x * spread0, y0 + perp_y * spread0),
