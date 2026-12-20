@@ -267,8 +267,12 @@ class WorldPanel(QWidget):
         setup.addRow("주인공", self.hero_combo)
         left.addWidget(setup_box)
 
-        music_box = QGroupBox("출발 맵 음악")
+        music_box = QGroupBox("맵 음악")
         music_layout = QVBoxLayout(music_box)
+        self.music_map_combo = QComboBox()
+        self.music_map_combo.setToolTip("음악을 지정할 맵입니다. 맵마다 다른 곡을 고를 수 있습니다.")
+        self.music_map_combo.currentIndexChanged.connect(self._on_music_map_chosen)
+        music_layout.addWidget(self.music_map_combo)
         self.music_label = QLabel("음악 없음")
         self.music_label.setWordWrap(True)
         music_layout.addWidget(self.music_label)
@@ -421,6 +425,7 @@ class WorldPanel(QWidget):
         current_hero = str(self.hero_combo.currentData() or self._world.protagonist)
         current_from = self._from_map or current_main
         current_to = self._to_map
+        current_music_map = str(self.music_map_combo.currentData() or "") or current_from
         known_maps = set(maps)
         if current_main not in known_maps:
             current_main = self._world.main_map if self._world.main_map in known_maps else ""
@@ -428,6 +433,8 @@ class WorldPanel(QWidget):
             current_from = current_main
         if current_to not in known_maps:
             current_to = ""
+        if current_music_map not in known_maps:
+            current_music_map = current_from
 
         self.main_map_combo.blockSignals(True)
         self.main_map_combo.clear()
@@ -447,7 +454,11 @@ class WorldPanel(QWidget):
         if index >= 0:
             self.hero_combo.setCurrentIndex(index)
 
-        for combo, current in ((self.from_map_combo, current_from), (self.to_map_combo, current_to)):
+        for combo, current in (
+            (self.from_map_combo, current_from),
+            (self.to_map_combo, current_to),
+            (self.music_map_combo, current_music_map),
+        ):
             combo.blockSignals(True)
             combo.clear()
             combo.addItem("맵 선택", "")
@@ -457,6 +468,7 @@ class WorldPanel(QWidget):
             if index >= 0:
                 combo.setCurrentIndex(index)
             combo.blockSignals(False)
+        self._refresh_music_label()
 
         self.library_combo.clear()
         worlds = list_worlds()
@@ -568,10 +580,36 @@ class WorldPanel(QWidget):
                 self.from_map_combo.setCurrentIndex(index)
             else:
                 self._load_from_map(name)
+            self._select_music_map(name)
 
     def _on_from_map_chosen(self, *_args) -> None:
         name = str(self.from_map_combo.currentData() or "").strip()
         self._load_from_map(name)
+        if name:
+            self._select_music_map(name)
+
+    def _on_music_map_chosen(self, *_args) -> None:
+        self._refresh_music_label()
+
+    def _music_map_name(self) -> str:
+        return str(self.music_map_combo.currentData() or "").strip()
+
+    def _select_music_map(self, name: str) -> None:
+        index = self.music_map_combo.findData(name)
+        if index < 0:
+            self._refresh_music_label()
+            return
+        self.music_map_combo.blockSignals(True)
+        self.music_map_combo.setCurrentIndex(index)
+        self.music_map_combo.blockSignals(False)
+        self._refresh_music_label()
+
+    def _refresh_music_label(self) -> None:
+        name = self._music_map_name()
+        if not name:
+            self.music_label.setText("음악 없음")
+            return
+        self.music_label.setText(self._world.music_for(name) or "음악 없음")
 
     def _on_to_map_chosen(self, *_args) -> None:
         name = str(self.to_map_combo.currentData() or "").strip()
@@ -597,7 +635,6 @@ class WorldPanel(QWidget):
         game_map = self._ensure_map(name)
         if game_map is None:
             self.from_preview.set_map(None)
-            self.music_label.setText("음악 없음")
             self.npc_list.clear()
             self._close_dialogue_dialog()
             self.transfer_list.clear()
@@ -610,7 +647,6 @@ class WorldPanel(QWidget):
             for cell in item.source_cells()
         }
         self.from_preview.set_map(game_map, markers=markers)
-        self.music_label.setText(self._world.music_for(name) or "음악 없음")
         self._fill_npc_list(game_map)
         self._fill_transfer_list()
         self._refresh_to_markers()
@@ -886,8 +922,9 @@ class WorldPanel(QWidget):
             self.link_label.setText("연결: (왼쪽·오른쪽 맵에서 칸을 누르면 서로 오가도록 연결됩니다)")
 
     def _pick_music(self) -> None:
-        if not self._from_map:
-            QMessageBox.information(self, "월드", "출발 맵을 먼저 고르세요.")
+        music_map = self._music_map_name()
+        if not music_map:
+            QMessageBox.information(self, "월드", "음악을 지정할 맵을 먼저 고르세요.")
             return
         self._sync_world_from_form()
         if not self._world.name.strip():
@@ -905,20 +942,21 @@ class WorldPanel(QWidget):
             return
         try:
             relative = copy_music_into_world(self._world.name, Path(path))
-            self._world.set_music(self._from_map, relative)
+            self._world.set_music(music_map, relative)
             save_world(self._world)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "월드", str(exc))
             return
         self.music_label.setText(relative)
-        self.append_log(f"{self._from_map} 음악: {relative}")
+        self.append_log(f"{music_map} 음악: {relative}")
 
     def _clear_music(self) -> None:
-        if not self._from_map:
+        music_map = self._music_map_name()
+        if not music_map:
             return
-        self._world.set_music(self._from_map, "")
+        self._world.set_music(music_map, "")
         self.music_label.setText("음악 없음")
-        self.append_log(f"{self._from_map} 음악을 지웠습니다.")
+        self.append_log(f"{music_map} 음악을 지웠습니다.")
 
     def _on_npc_selected(self, row: int) -> None:
         if self._filling_npcs:
