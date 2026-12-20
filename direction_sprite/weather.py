@@ -19,7 +19,7 @@ EFFECT_SNOW = "snow"
 EFFECT_RAIN = "rain"
 EFFECT_SUN = "sun"
 EFFECT_DARK = "dark"
-DARK_RADIUS_TILES = 4
+DARK_RADIUS_TILES = 2.8
 EFFECT_CHOICES = (
     (EFFECT_NONE, "없음"),
     (EFFECT_SNOW, "눈"),
