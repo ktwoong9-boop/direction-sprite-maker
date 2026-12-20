@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+import math
+
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
+from PyQt6.QtGui import (
+    QColor,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPolygonF,
+    QRadialGradient,
+)
 
 EFFECT_NONE = ""
 EFFECT_SNOW = "snow"
@@ -71,19 +80,81 @@ def _paint_rain(painter: QPainter, rect: QRectF, clock: float) -> None:
 
 
 def _paint_sun(painter: QPainter, rect: QRectF, clock: float) -> None:
-    painter.fillRect(rect, QColor(255, 214, 120, 28))
+    """Warm light from the upper left, with soft shafts that fade and drift slowly."""
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setPen(Qt.PenStyle.NoPen)
-    sway = (clock * 8) % 40
-    for index in range(5):
-        left = rect.left() + rect.width() * (0.08 + index * 0.18) + sway
-        painter.setBrush(QColor(255, 236, 170, 26))
-        painter.drawPolygon(
-            QPolygonF(
-                [
-                    QPointF(left, rect.top()),
-                    QPointF(left + 28, rect.top()),
-                    QPointF(left + 78, rect.bottom()),
-                    QPointF(left + 42, rect.bottom()),
-                ]
-            )
+    breath = 0.94 + 0.06 * math.sin(clock * 0.35)
+
+    wash = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    wash.setColorAt(0.0, QColor(255, 228, 184, int(28 * breath)))
+    wash.setColorAt(0.42, QColor(255, 216, 164, int(12 * breath)))
+    wash.setColorAt(0.78, QColor(255, 210, 158, int(4 * breath)))
+    wash.setColorAt(1.0, QColor(255, 210, 158, 0))
+    painter.fillRect(rect, wash)
+
+    source = QPointF(rect.left() + rect.width() * 0.06, rect.top() + rect.height() * 0.02)
+    glow = QRadialGradient(source, max(rect.width(), rect.height()) * 0.58)
+    glow.setColorAt(0.0, QColor(255, 240, 206, int(36 * breath)))
+    glow.setColorAt(0.38, QColor(255, 224, 176, int(12 * breath)))
+    glow.setColorAt(1.0, QColor(255, 216, 168, 0))
+    painter.fillRect(rect, glow)
+
+    drift = math.sin(clock * 0.16) * min(18.0, rect.width() * 0.025)
+    sway = math.sin(clock * 0.11) * min(10.0, rect.height() * 0.012)
+    for index, start in enumerate((0.10, 0.28, 0.46)):
+        _paint_sun_shaft(painter, rect, start, drift, sway, breath, index)
+
+
+def _paint_sun_shaft(
+    painter: QPainter,
+    rect: QRectF,
+    start: float,
+    drift: float,
+    sway: float,
+    breath: float,
+    index: int,
+) -> None:
+    width = rect.width()
+    height = rect.height()
+    origin_x = rect.left() + width * start + drift
+    origin_y = rect.top() - height * 0.10
+    reach_x = width * (0.34 + index * 0.03)
+    reach_y = height * 1.12 + sway
+    length = math.hypot(reach_x, reach_y) or 1.0
+    perp_x = -reach_y / length
+    perp_y = reach_x / length
+    half = min(width, height) * (0.070 + index * 0.012)
+    steps = 8
+    peak = 40 - index * 5
+    for step in range(steps):
+        t0 = step / steps
+        t1 = (step + 1) / steps
+        fade = (1.0 - t0) ** 1.15
+        alpha = int(peak * fade * breath)
+        if alpha <= 1:
+            continue
+        x0 = origin_x + reach_x * t0
+        y0 = origin_y + reach_y * t0
+        x1 = origin_x + reach_x * t1
+        y1 = origin_y + reach_y * t1
+        spread0 = half * (0.62 + t0 * 0.85)
+        spread1 = half * (0.62 + t1 * 0.85)
+        shaft = QPolygonF(
+            [
+                QPointF(x0 + perp_x * spread0, y0 + perp_y * spread0),
+                QPointF(x0 - perp_x * spread0, y0 - perp_y * spread0),
+                QPointF(x1 - perp_x * spread1, y1 - perp_y * spread1),
+                QPointF(x1 + perp_x * spread1, y1 + perp_y * spread1),
+            ]
         )
+        across = QLinearGradient(
+            QPointF(x0 + perp_x * spread0, y0 + perp_y * spread0),
+            QPointF(x0 - perp_x * spread0, y0 - perp_y * spread0),
+        )
+        across.setColorAt(0.0, QColor(255, 236, 198, 0))
+        across.setColorAt(0.35, QColor(255, 244, 214, int(alpha * 0.55)))
+        across.setColorAt(0.5, QColor(255, 246, 220, alpha))
+        across.setColorAt(0.65, QColor(255, 244, 214, int(alpha * 0.55)))
+        across.setColorAt(1.0, QColor(255, 236, 198, 0))
+        painter.setBrush(across)
+        painter.drawPolygon(shaft)
