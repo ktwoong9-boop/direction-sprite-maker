@@ -43,6 +43,7 @@ from direction_sprite.npc_library import make_dialogue_face
 from direction_sprite.walk import FOOT_PAD, combat_facing, match_motions, run_lifts
 from direction_sprite.world import SPEAKER_HERO, DialogueNode, WorldData, nodes_from_lines
 from direction_sprite.world_library import resolve_music_path
+from direction_sprite.weather import paint_weather
 from direction_sprite.worldmap import GameMap, MapNpcDef, load_map
 
 try:
@@ -486,6 +487,7 @@ class GameCanvas(QWidget):
         self._paint_chunks(painter, cache, origin_x, origin_y)
         self._paint_sorted(painter, cache, origin_x, origin_y, size)
         self._paint_talk_mark(painter, cache, origin_x, origin_y, size)
+        paint_weather(painter, game_map.effect, QRectF(self.rect()), self._prop_time)
         self._paint_say(painter)
         controls = "방향키·W/D 이동 · 두 번: 달리기 · Space 점프/대화 · A 공격 · S 필살기 · 1~4 행동 · E 대화 · Enter 말하기"
         if self._talk is not None:

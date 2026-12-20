@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import QApplication
 from direction_sprite.config import AppConfig
 from direction_sprite.library import list_characters
 from direction_sprite.ui.dialogue_dialog import DialogueEditorDialog
-from direction_sprite.ui.game_view import GameWindow, _bake_map, render_map_overview
+from direction_sprite.ui.game_view import GameWindow, _chunk_pixmap, _prepare_map, render_map_overview
 from direction_sprite.ui.main_window import MainWindow
 from direction_sprite.world import (
     SPEAKER_HERO,
@@ -38,7 +38,8 @@ def main() -> int:
     assert all(placed.uid > 0 for placed in game_map.npc_placements)
     overview = render_map_overview(game_map, max_side=160)
     assert overview.width() > 0 and overview.height() > 0
-    cache = _bake_map(game_map)
+    cache = _prepare_map(game_map)
+    assert _chunk_pixmap(cache, 0, 0) is not None
     assert cache.chunks
 
     world = WorldData(

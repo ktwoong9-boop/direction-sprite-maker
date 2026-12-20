@@ -35,6 +35,7 @@ from direction_sprite.structure_library import (
 )
 from direction_sprite.ui.footprint_grid import FootprintGrid
 from direction_sprite.tileset_library import list_saved_tilesets, load_saved_tileset
+from direction_sprite.weather import EFFECT_CHOICES, normalize_effect, paint_weather
 from direction_sprite.worldmap import (
     DEFAULT_HEIGHT,
     DEFAULT_WIDTH,
@@ -155,7 +156,9 @@ class MapCanvas(QWidget):
     def _advance(self) -> None:
         self._clock += 0.05
         game_map = self._map
-        if game_map is not None and any(len(prop.frames) > 1 for prop in game_map.props):
+        if game_map is None:
+            return
+        if normalize_effect(game_map.effect) or any(len(prop.frames) > 1 for prop in game_map.props):
             self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -192,6 +195,7 @@ class MapCanvas(QWidget):
             painter.drawLine(x * size, first_y * size, x * size, (last_y + 1) * size)
         for y in range(first_y, last_y + 2):
             painter.drawLine(first_x * size, y * size, (last_x + 1) * size, y * size)
+        paint_weather(painter, game_map.effect, QRectF(event.rect()), self._clock)
         painter.setBrush(QColor("#f2c14e"))
         painter.setPen(Qt.PenStyle.NoPen)
         marker = max(6, size // 5)
@@ -575,8 +579,22 @@ class MapEditor(QWidget):
         self.height_spin.setValue(game_map.height)
         if game_map.name:
             self.name_edit.setText(game_map.name)
+        self._sync_effect_combo(game_map.effect)
         self._reload_maps(game_map.name)
         self._sync_label()
+
+    def _sync_effect_combo(self, effect: str) -> None:
+        index = self.effect_combo.findData(normalize_effect(effect))
+        self.effect_combo.blockSignals(True)
+        self.effect_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.effect_combo.blockSignals(False)
+
+    def _effect_chosen(self) -> None:
+        game_map = self._map
+        if game_map is None:
+            return
+        game_map.effect = normalize_effect(self.effect_combo.currentData())
+        self.canvas.update()
 
     def select_terrain(self, terrain_id: int) -> None:
         button = self.palette_group.button(terrain_id)
@@ -776,6 +794,11 @@ class MapEditor(QWidget):
         size_row.addWidget(self.height_spin)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("맵 이름")
+        self.effect_combo = QComboBox()
+        for value, label in EFFECT_CHOICES:
+            self.effect_combo.addItem(label, value)
+        self.effect_combo.setToolTip("이 맵에 눈, 비, 햇살 효과를 넣습니다. 없음이면 예전과 같습니다.")
+        self.effect_combo.currentIndexChanged.connect(self._effect_chosen)
         self.save_button = QPushButton("맵 저장")
         self.save_button.clicked.connect(self._save)
         self.test_button = QPushButton("필드에서 시험")
@@ -790,8 +813,10 @@ class MapEditor(QWidget):
         file_layout.addLayout(size_row, 2, 0, 1, 2)
         file_layout.addWidget(self.resize_button, 3, 0, 1, 2)
         file_layout.addWidget(self.name_edit, 4, 0, 1, 2)
-        file_layout.addWidget(self.save_button, 5, 0)
-        file_layout.addWidget(self.test_button, 5, 1)
+        file_layout.addWidget(QLabel("효과"), 5, 0)
+        file_layout.addWidget(self.effect_combo, 5, 1)
+        file_layout.addWidget(self.save_button, 6, 0)
+        file_layout.addWidget(self.test_button, 6, 1)
         panel.addWidget(file_box)
         self._reload_maps()
 

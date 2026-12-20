@@ -19,6 +19,7 @@ from direction_sprite.structure import (
     resolve_blocked,
 )
 from direction_sprite.tileset import TILE_COUNT, repair_tiles, tile_index
+from direction_sprite.weather import normalize_effect
 
 MAPS_DIR = APP_DIR / "maps"
 TILE_SIZE = 48
@@ -110,6 +111,7 @@ class GameMap:
     npc_defs: list[MapNpcDef] = field(default_factory=list)
     npc_placements: list[PlacedNpc] = field(default_factory=list)
     next_npc_uid: int = 1
+    effect: str = ""
     _stamps: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -755,6 +757,7 @@ def save_map(game_map: GameMap) -> Path:
             {"prop": placed.prop_id, "x": placed.x, "y": placed.y}
             for placed in game_map.placements
         ],
+        "effect": normalize_effect(game_map.effect),
     }
     npc_payload: list[dict[str, object]] = []
     for npc_index, npc in enumerate(game_map.npc_defs):
@@ -867,6 +870,7 @@ def _read_map(folder: Path) -> GameMap:
         objects=[int(value) for value in data.get("objects") or []],
         start_x=int(start.get("x") or 0),
         start_y=int(start.get("y") or 0),
+        effect=normalize_effect(data.get("effect")),
     )
     terrains = data.get("terrains")
     if isinstance(terrains, list) and terrains:

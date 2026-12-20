@@ -23,6 +23,7 @@ from direction_sprite.npc import (
 )
 from direction_sprite.npc_library import make_dialogue_face
 from direction_sprite.walk import FOOT_PAD, combat_facing, match_motions, run_lifts
+from direction_sprite.weather import paint_weather
 from direction_sprite.worldmap import GameMap, MapNpcDef
 
 DISPLAY_HEIGHT = 128
@@ -403,6 +404,7 @@ class FieldView(QWidget):
         self._paint_world(painter)
         if self._map is not None:
             self._paint_sorted(painter)
+            paint_weather(painter, self._map.effect, QRectF(self.rect()), self._prop_time)
         else:
             self._paint_character(painter)
         sprite, phase = self._current_sprite()
