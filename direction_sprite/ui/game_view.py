@@ -1,7 +1,9 @@
 """Standalone game test window for a world: maps, transfers, dialogue, BGM.
 
-Does not reuse FieldView. Ground is baked into chunks; sprites are pre-scaled;
-off-screen props/NPCs are culled; distant NPCs skip AI until the camera nears.
+Does not reuse FieldView. Only the current map is prepared at start. Linked maps
+load in the background. Ground chunks are baked and drawn only when they enter
+the view; sprites are pre-scaled; off-screen props/NPCs are culled; distant NPCs
+skip AI until the camera nears.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from PIL import Image
-from PyQt6.QtCore import QPointF, QRectF, QUrl, Qt, QTimer
+from PyQt6.QtCore import QPointF, QRectF, QThread, QUrl, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPixmap, QKeyEvent
 from PyQt6.QtWidgets import QMainWindow, QMessageBox, QWidget
 
@@ -124,6 +126,7 @@ class _TalkState:
 @dataclass
 class _MapCache:
     game_map: GameMap
+    tile_pixmaps: list[list[QPixmap]] = field(default_factory=list)
     chunks: dict[tuple[int, int], QPixmap] = field(default_factory=dict)
     prop_frames: list[list[QPixmap]] = field(default_factory=list)
     prop_rects: list[tuple[float, float, float, float]] = field(default_factory=list)  # tile units
@@ -178,6 +181,10 @@ class GameCanvas(QWidget):
         self._transfer_ready_at = 0.0
         self._pending_transfer: tuple[str, int, int, str] | None = None
         self._baked: dict[str, _MapCache] = {}
+        self._loaded: dict[str, GameMap] = {}
+        self._preload_queue: list[str] = []
+        self._loader: _MapLoadThread | None = None
+        self._load_token = 0
         self._on_map_changed = None
         self._timer = QTimer(self)
         self._timer.setInterval(16)
@@ -186,10 +193,20 @@ class GameCanvas(QWidget):
     def set_world(self, world: WorldData, *, world_name: str) -> None:
         self._world = world
         self._world_name = world_name
+        self._load_token += 1
+        self._stop_loader()
         self._baked.clear()
+        self._loaded.clear()
+        self._preload_queue.clear()
         if not world.main_map.strip():
             raise ValueError("메인 맵을 지정하세요.")
         self.enter_map(world.main_map.strip())
+
+    def shutdown(self) -> None:
+        self._load_token += 1
+        self._stop_loader()
+        self._preload_queue.clear()
+        self._timer.stop()
 
     def set_protagonist(self, character_name: str) -> None:
         saved = load_character(character_name)
@@ -228,8 +245,10 @@ class GameCanvas(QWidget):
         try:
             cache = self._baked.get(map_name)
             if cache is None:
-                game_map = load_map(map_name)
-                cache = _bake_map(game_map)
+                game_map = self._loaded.pop(map_name, None)
+                if game_map is None:
+                    game_map = load_map(map_name)
+                cache = _prepare_map(game_map)
                 self._baked[map_name] = cache
             game_map = cache.game_map
         except (OSError, ValueError, MemoryError, RuntimeError) as exc:
@@ -293,14 +312,14 @@ class GameCanvas(QWidget):
         if timer_was_active:
             self._last = time.perf_counter()
             self._timer.start()
-        # Warm one linked map at a time so the return hop stays instant
-        # without freezing the UI for every destination at once.
-        QTimer.singleShot(80, self._preload_next_linked_map)
+        # Read linked maps off the UI thread. Preparing pictures waits until entry.
+        self._queue_linked_preloads()
 
-    def _preload_next_linked_map(self) -> None:
+    def _linked_map_names(self) -> list[str]:
         world = self._world
         if world is None or not self._map_name:
-            return
+            return []
+        names: list[str] = []
         for transfer in world.transfers:
             candidates = []
             if transfer.from_map == self._map_name and transfer.to_map.strip():
@@ -308,15 +327,56 @@ class GameCanvas(QWidget):
             if transfer.to_map == self._map_name and transfer.from_map.strip():
                 candidates.append(transfer.from_map.strip())
             for name in candidates:
-                if name in self._baked:
-                    continue
-                try:
-                    game_map = load_map(name)
-                    self._baked[name] = _bake_map(game_map)
-                except (OSError, ValueError, MemoryError, RuntimeError):
-                    continue
-                QTimer.singleShot(80, self._preload_next_linked_map)
-                return
+                if name not in names:
+                    names.append(name)
+        return names
+
+    def _queue_linked_preloads(self) -> None:
+        loading = self._loader.map_name if self._loader is not None else ""
+        for name in self._linked_map_names():
+            if name in self._baked or name in self._loaded or name in self._preload_queue or name == loading:
+                continue
+            self._preload_queue.append(name)
+        self._start_next_preload()
+
+    def _start_next_preload(self) -> None:
+        if self._loader is not None:
+            return
+        while self._preload_queue:
+            name = self._preload_queue.pop(0)
+            if name in self._baked or name in self._loaded:
+                continue
+            loader = _MapLoadThread(self._load_token, name, self)
+            loader.loaded.connect(self._on_preload_loaded)
+            loader.failed.connect(self._on_preload_failed)
+            loader.finished.connect(self._finish_loader)
+            loader.finished.connect(loader.deleteLater)
+            self._loader = loader
+            loader.start()
+            return
+
+    def _on_preload_loaded(self, token: int, name: str, game_map: object) -> None:
+        if token != self._load_token or not isinstance(game_map, GameMap):
+            return
+        if name not in self._baked:
+            self._loaded[name] = game_map
+
+    def _on_preload_failed(self, token: int, name: str) -> None:
+        del token, name
+
+    def _stop_loader(self) -> None:
+        loader = self._loader
+        self._loader = None
+        if loader is None:
+            return
+        loader.requestInterruption()
+        loader.wait(8000)
+
+    def _finish_loader(self) -> None:
+        if self.sender() is not self._loader:
+            return
+        self._loader = None
+        self._start_next_preload()
 
     def current_map_name(self) -> str:
         return self._map_name
@@ -425,7 +485,7 @@ class GameCanvas(QWidget):
         last_cy = min(max_cy, int((self.height() - origin_y) // chunk_px) + 1)
         for cy in range(first_cy, last_cy + 1):
             for cx in range(first_cx, last_cx + 1):
-                pixmap = cache.chunks.get((cx, cy))
+                pixmap = _chunk_pixmap(cache, cx, cy)
                 if pixmap is None:
                     continue
                 painter.drawPixmap(
@@ -1230,35 +1290,36 @@ class GameWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._player is not None:
             self._player.stop()
+        self._canvas.shutdown()
         super().closeEvent(event)
 
 
-def _bake_map(game_map: GameMap) -> _MapCache:
+class _MapLoadThread(QThread):
+    loaded = pyqtSignal(int, str, object)
+    failed = pyqtSignal(int, str)
+
+    def __init__(self, token: int, map_name: str, parent=None) -> None:
+        super().__init__(parent)
+        self._token = token
+        self.map_name = map_name
+
+    def run(self) -> None:
+        if self.isInterruptionRequested():
+            return
+        try:
+            game_map = load_map(self.map_name)
+        except (OSError, ValueError, MemoryError, RuntimeError):
+            if not self.isInterruptionRequested():
+                self.failed.emit(self._token, self.map_name)
+            return
+        if not self.isInterruptionRequested():
+            self.loaded.emit(self._token, self.map_name, game_map)
+
+
+def _prepare_map(game_map: GameMap) -> _MapCache:
+    """Prepare sprites for one map. Ground chunks are baked later, when first seen."""
     size = game_map.tile_size
     tile_pixmaps = [[_to_pixmap(tile) for tile in terrain.tiles] for terrain in game_map.terrains]
-    chunks: dict[tuple[int, int], QPixmap] = {}
-    for cy in range(0, (game_map.height + CHUNK - 1) // CHUNK):
-        for cx in range(0, (game_map.width + CHUNK - 1) // CHUNK):
-            cols = min(CHUNK, game_map.width - cx * CHUNK)
-            rows = min(CHUNK, game_map.height - cy * CHUNK)
-            if cols <= 0 or rows <= 0:
-                continue
-            image = QImage(cols * size, rows * size, QImage.Format.Format_ARGB32_Premultiplied)
-            image.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(image)
-            for row in range(rows):
-                for col in range(cols):
-                    mx = cx * CHUNK + col
-                    my = cy * CHUNK + row
-                    for terrain_index, tile in game_map.cell_layers(mx, my):
-                        if terrain_index < 0 or terrain_index >= len(tile_pixmaps):
-                            continue
-                        frames = tile_pixmaps[terrain_index]
-                        if not 0 <= tile < len(frames):
-                            continue
-                        painter.drawPixmap(col * size, row * size, size, size, frames[tile])
-            painter.end()
-            chunks[(cx, cy)] = QPixmap.fromImage(image)
 
     prop_frames: list[list[QPixmap]] = []
     for prop in game_map.props:
@@ -1312,7 +1373,8 @@ def _bake_map(game_map: GameMap) -> _MapCache:
 
     return _MapCache(
         game_map=game_map,
-        chunks=chunks,
+        tile_pixmaps=tile_pixmaps,
+        chunks={},
         prop_frames=prop_frames,
         prop_rects=prop_rects,
         npc_idle=npc_idle,
@@ -1321,6 +1383,36 @@ def _bake_map(game_map: GameMap) -> _MapCache:
         npc_faces=npc_faces,
         npc_content=npc_content,
     )
+
+
+def _chunk_pixmap(cache: _MapCache, cx: int, cy: int) -> QPixmap | None:
+    cached = cache.chunks.get((cx, cy))
+    if cached is not None:
+        return cached
+    game_map = cache.game_map
+    size = game_map.tile_size
+    cols = min(CHUNK, game_map.width - cx * CHUNK)
+    rows = min(CHUNK, game_map.height - cy * CHUNK)
+    if cols <= 0 or rows <= 0:
+        return None
+    image = QImage(cols * size, rows * size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    for row in range(rows):
+        for col in range(cols):
+            mx = cx * CHUNK + col
+            my = cy * CHUNK + row
+            for terrain_index, tile in game_map.cell_layers(mx, my):
+                if terrain_index < 0 or terrain_index >= len(cache.tile_pixmaps):
+                    continue
+                frames = cache.tile_pixmaps[terrain_index]
+                if not 0 <= tile < len(frames):
+                    continue
+                painter.drawPixmap(col * size, row * size, size, size, frames[tile])
+    painter.end()
+    pixmap = QPixmap.fromImage(image)
+    cache.chunks[(cx, cy)] = pixmap
+    return pixmap
 
 
 def render_map_overview(game_map: GameMap, *, max_side: int = 480) -> QPixmap:
