@@ -180,6 +180,7 @@ class GameCanvas(QWidget):
         self._transfer_lock = False
         self._transfer_ready_at = 0.0
         self._pending_transfer: tuple[str, int, int, str] | None = None
+        self._travel_name = ""
         self._baked: dict[str, _MapCache] = {}
         self._loaded: dict[str, GameMap] = {}
         self._preload_queue: list[str] = []
@@ -471,7 +472,29 @@ class GameCanvas(QWidget):
         )
         if self._talk is not None:
             self._paint_talk(painter)
+        if self._travel_name:
+            self._paint_travel_name(painter)
         painter.end()
+
+    def _paint_travel_name(self, painter: QPainter) -> None:
+        font = QFont(painter.font())
+        font.setBold(True)
+        font.setPointSize(22)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        text_w = metrics.horizontalAdvance(self._travel_name)
+        text_h = metrics.height()
+        box = QRectF(
+            (self.width() - text_w) / 2 - 18,
+            (self.height() - text_h) / 2 - 10,
+            text_w + 36,
+            text_h + 20,
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(12, 14, 20, 190))
+        painter.drawRoundedRect(box, 10, 10)
+        painter.setPen(QColor("#fff6d8"))
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._travel_name)
 
     def _paint_chunks(self, painter: QPainter, cache: _MapCache, origin_x: float, origin_y: float) -> None:
         game_map = cache.game_map
@@ -789,11 +812,18 @@ class GameCanvas(QWidget):
 
     def _apply_pending_transfer(self) -> None:
         pending = self._pending_transfer
-        self._pending_transfer = None
         if pending is None:
             return
         to_map, to_x, to_y, facing = pending
-        self.enter_map(to_map, cell_x=to_x, cell_y=to_y, facing=facing)
+        # Paint the destination name before the hop blocks the screen.
+        self._travel_name = to_map
+        self.repaint()
+        self._pending_transfer = None
+        try:
+            self.enter_map(to_map, cell_x=to_x, cell_y=to_y, facing=facing)
+        finally:
+            self._travel_name = ""
+            self.update()
 
     def _maybe_release_transfer_lock(self) -> None:
         if not self._transfer_lock or self._cache is None or self._world is None:
