@@ -94,9 +94,10 @@ def _paint_dark(painter: QPainter, rect: QRectF, focus: QPointF, clear_radius: f
     fog = QRadialGradient(focus, far)
     fog.setColorAt(0.0, QColor(4, 6, 12, 0))
     fog.setColorAt(edge, QColor(4, 6, 12, 0))
-    fog.setColorAt(edge + (1.0 - edge) * 0.28, QColor(6, 8, 16, 96))
-    fog.setColorAt(edge + (1.0 - edge) * 0.62, QColor(4, 6, 14, 168))
-    fog.setColorAt(1.0, QColor(2, 3, 8, 220))
+    fog.setColorAt(edge + (1.0 - edge) * 0.18, QColor(4, 6, 12, 128))
+    fog.setColorAt(edge + (1.0 - edge) * 0.42, QColor(3, 4, 10, 196))
+    fog.setColorAt(edge + (1.0 - edge) * 0.70, QColor(2, 3, 8, 232))
+    fog.setColorAt(1.0, QColor(1, 2, 6, 248))
     painter.fillRect(rect, fog)
 
 
