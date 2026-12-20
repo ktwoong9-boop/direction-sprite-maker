@@ -16,7 +16,17 @@ from pathlib import Path
 
 from PIL import Image
 from PyQt6.QtCore import QPointF, QRectF, QThread, QUrl, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPixmap, QKeyEvent
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QGuiApplication,
+    QImage,
+    QInputMethodEvent,
+    QKeyEvent,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PyQt6.QtWidgets import QMainWindow, QMessageBox, QWidget
 
 from direction_sprite.library import load_character
@@ -57,6 +67,7 @@ NPC_BASE_SPEED = 72.0
 NPC_APPROACH_STOP = 1.15
 NPC_FLEE_RADIUS = 4.5
 NPC_TALK_RADIUS = 1.6
+CHAT_LIMIT = 60
 NPC_CYCLE_RATIO = 0.55
 PLAYER_RADIUS = 0.30
 NPC_RADIUS = 0.34
@@ -142,6 +153,7 @@ class GameCanvas(QWidget):
         super().__init__(parent)
         self.setMinimumSize(720, 480)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
         self._world: WorldData | None = None
         self._world_name = ""
         self._map_name = ""
@@ -181,6 +193,10 @@ class GameCanvas(QWidget):
         self._transfer_ready_at = 0.0
         self._pending_transfer: tuple[str, int, int, str] | None = None
         self._travel_name = ""
+        self._chat_open = False
+        self._chat_text = ""
+        self._chat_preedit = ""
+        self._say_text = ""
         self._baked: dict[str, _MapCache] = {}
         self._loaded: dict[str, GameMap] = {}
         self._preload_queue: list[str] = []
@@ -266,6 +282,7 @@ class GameCanvas(QWidget):
         self._cache = cache
         self._talk = None
         self._talk_hint = ""
+        self._close_chat(keep_say=False)
         self._prop_time = 0.0
         self._display_height = float(game_map.tile_size) * 2.0
         self._actors = []
@@ -393,11 +410,17 @@ class GameCanvas(QWidget):
         super().hideEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        if event.isAutoRepeat():
+        if event.isAutoRepeat() and not self._chat_open:
             return
         key = event.key()
         if self._talk is not None:
             self._talk_key(key)
+            return
+        if self._chat_open:
+            self._chat_key(event)
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._open_chat()
             return
         if key == Qt.Key.Key_E:
             self._interact()
@@ -457,12 +480,15 @@ class GameCanvas(QWidget):
         self._paint_chunks(painter, cache, origin_x, origin_y)
         self._paint_sorted(painter, cache, origin_x, origin_y, size)
         self._paint_talk_mark(painter, cache, origin_x, origin_y, size)
-        controls = "방향키·W/D 이동 · 두 번: 달리기 · Space 점프/대화 · A 공격 · S 필살기 · 1~4 행동 · E 대화"
+        self._paint_say(painter)
+        controls = "방향키·W/D 이동 · 두 번: 달리기 · Space 점프/대화 · A 공격 · S 필살기 · 1~4 행동 · E 대화 · Enter 말하기"
         if self._talk is not None:
             if self._talk.choices():
                 controls = "↑↓ 선택 · 1~4 또는 Space 확정"
             else:
                 controls = "Space·E: 다음 / 닫기"
+        elif self._chat_open:
+            controls = "글자를 치면 말상자에 표시 · Enter 마치기 · Esc 취소"
         painter.setPen(QColor("#f2f2f2"))
         painter.drawText(
             12,
@@ -735,6 +761,12 @@ class GameCanvas(QWidget):
         if self._talk is not None:
             self._prop_time += dt
             self._update_talk_hint()
+            self.update()
+            return
+        if self._chat_open:
+            self._held.clear()
+            self._moving = False
+            self._prop_time += dt
             self.update()
             return
         if self._combat_time is not None:
@@ -1036,6 +1068,108 @@ class GameCanvas(QWidget):
             return entry.node_map(), start.id if start is not None else entry.nodes[0].id
         start_id, nodes = nodes_from_lines(fallback_lines)
         return {node.id: node for node in nodes}, start_id
+
+    def inputMethodEvent(self, event: QInputMethodEvent) -> None:  # noqa: N802
+        if not self._chat_open:
+            super().inputMethodEvent(event)
+            return
+        commit = event.commitString()
+        if commit:
+            self._append_chat(commit)
+            self._chat_preedit = ""
+        else:
+            self._chat_preedit = event.preeditString()
+        self.update()
+        event.accept()
+
+    def inputMethodQuery(self, query: Qt.InputMethodQuery):  # noqa: N802
+        if query == Qt.InputMethodQuery.ImEnabled:
+            return self._chat_open
+        return super().inputMethodQuery(query)
+
+    def _open_chat(self) -> None:
+        self._chat_open = True
+        self._chat_text = ""
+        self._chat_preedit = ""
+        self._held.clear()
+        self._moving = False
+        self._running = False
+        input_method = QGuiApplication.inputMethod()
+        if input_method is not None:
+            input_method.update(Qt.InputMethodQuery.ImEnabled)
+        self.update()
+
+    def _close_chat(self, *, keep_say: bool) -> None:
+        if not keep_say:
+            self._say_text = ""
+        self._chat_open = False
+        self._chat_text = ""
+        self._chat_preedit = ""
+
+    def _chat_key(self, event: QKeyEvent) -> None:
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self._close_chat(keep_say=True)
+            self.update()
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            text = (self._chat_text + self._chat_preedit).strip()
+            self._say_text = text[:CHAT_LIMIT]
+            self._close_chat(keep_say=True)
+            self.update()
+            return
+        if key == Qt.Key.Key_Backspace:
+            if self._chat_preedit:
+                return
+            self._chat_text = self._chat_text[:-1]
+            self.update()
+            return
+        text = event.text()
+        if text and text.isprintable() and not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            # Hangul arrives through the input method. Plain key text is for Latin and digits.
+            if not self._chat_preedit:
+                self._append_chat(text)
+            self.update()
+
+    def _append_chat(self, text: str) -> None:
+        room = CHAT_LIMIT - len(self._chat_text)
+        if room <= 0:
+            return
+        self._chat_text += text[:room]
+
+    def _say_display(self) -> str:
+        if self._chat_open:
+            shown = self._chat_text + self._chat_preedit
+            return shown + "▌"
+        return self._say_text
+
+    def _paint_say(self, painter: QPainter) -> None:
+        text = self._say_display()
+        if not text:
+            return
+        font = QFont(painter.font())
+        font.setPointSize(11)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        max_width = min(260, max(80, self.width() - 48))
+        bounds = metrics.boundingRect(0, 0, max_width, 200, int(Qt.TextFlag.TextWordWrap), text)
+        width = min(max_width, max(36, bounds.width() + 16))
+        height = max(24, bounds.height() + 12)
+        center_x = self.width() / 2
+        head_y = self.height() / 2 - self._display_height - 8
+        box = QRectF(center_x - width / 2, head_y - height, width, height)
+        painter.setPen(QPen(QColor(255, 255, 255, 210), 1))
+        painter.setBrush(QColor(20, 22, 30, 210))
+        painter.drawRoundedRect(box, 8, 8)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 22, 30, 210))
+        painter.drawEllipse(QPointF(center_x, box.bottom() + 5), 3.0, 3.0)
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(
+            box.adjusted(8, 6, -8, -6),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
+            text,
+        )
 
     def _talk_key(self, key: int) -> None:
         talk = self._talk
