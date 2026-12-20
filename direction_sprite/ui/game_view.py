@@ -69,6 +69,7 @@ NPC_FLEE_RADIUS = 4.5
 NPC_TALK_RADIUS = 1.6
 CHAT_LIMIT = 60
 SAY_SECONDS = 5.0
+TRAVEL_NAME_SECONDS = 3.0
 NPC_CYCLE_RATIO = 0.55
 PLAYER_RADIUS = 0.30
 NPC_RADIUS = 0.34
@@ -194,6 +195,7 @@ class GameCanvas(QWidget):
         self._transfer_ready_at = 0.0
         self._pending_transfer: tuple[str, int, int, str] | None = None
         self._travel_name = ""
+        self._travel_until = 0.0
         self._chat_open = False
         self._chat_text = ""
         self._chat_preedit = ""
@@ -214,6 +216,8 @@ class GameCanvas(QWidget):
         self._world_name = world_name
         self._load_token += 1
         self._stop_loader()
+        self._travel_name = ""
+        self._travel_until = 0.0
         self._baked.clear()
         self._loaded.clear()
         self._preload_queue.clear()
@@ -500,7 +504,7 @@ class GameCanvas(QWidget):
         )
         if self._talk is not None:
             self._paint_talk(painter)
-        if self._travel_name:
+        if self._travel_name and (not self._travel_until or time.perf_counter() < self._travel_until):
             self._paint_travel_name(painter)
         painter.end()
 
@@ -761,6 +765,7 @@ class GameCanvas(QWidget):
         dt = min(0.05, now - self._last)
         self._last = now
         self._expire_say(now)
+        self._expire_travel_name(now)
         if self._talk is not None:
             self._prop_time += dt
             self._update_talk_hint()
@@ -852,12 +857,19 @@ class GameCanvas(QWidget):
         to_map, to_x, to_y, facing = pending
         # Paint the destination name before the hop blocks the screen.
         self._travel_name = to_map
+        self._travel_until = 0.0
         self.repaint()
         self._pending_transfer = None
         try:
             self.enter_map(to_map, cell_x=to_x, cell_y=to_y, facing=facing)
         finally:
-            self._travel_name = ""
+            if self._map_name == to_map and self._cache is not None:
+                # Keep the name for a full three seconds after the new map is up,
+                # even if the player starts walking immediately.
+                self._travel_until = time.perf_counter() + TRAVEL_NAME_SECONDS
+            else:
+                self._travel_name = ""
+                self._travel_until = 0.0
             self.update()
 
     def _maybe_release_transfer_lock(self) -> None:
@@ -1148,6 +1160,11 @@ class GameCanvas(QWidget):
         if self._say_text and now >= self._say_until:
             self._say_text = ""
             self._say_until = 0.0
+
+    def _expire_travel_name(self, now: float) -> None:
+        if self._travel_name and self._travel_until and now >= self._travel_until:
+            self._travel_name = ""
+            self._travel_until = 0.0
 
     def _say_display(self) -> str:
         if self._chat_open:
