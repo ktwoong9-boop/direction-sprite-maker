@@ -612,49 +612,6 @@ def _base_anchor_x(crop: Image.Image) -> int:
     return int(round(total / weight))
 
 
-def bottom_empty_pixels(frames: list[Image.Image], *, alpha: int = 16) -> int:
-    """Trailing rows that are transparent in every frame."""
-    if not frames:
-        return 0
-    empty: int | None = None
-    for frame in frames:
-        channel = np.asarray(frame.convert("RGBA").getchannel("A"))
-        count = 0
-        for row in channel[::-1]:
-            if int(row.max()) >= alpha:
-                break
-            count += 1
-        empty = count if empty is None else min(empty, count)
-    return int(empty or 0)
-
-
-def crop_frames_bottom(frames: list[Image.Image], pixels: int) -> list[Image.Image]:
-    """Cut the same number of rows from the bottom of every frame."""
-    cut = max(0, int(pixels))
-    if cut <= 0:
-        return [frame.convert("RGBA") for frame in frames]
-    cropped: list[Image.Image] = []
-    for frame in frames:
-        image = frame.convert("RGBA")
-        keep = max(1, image.height - cut)
-        cropped.append(image.crop((0, 0, image.width, keep)))
-    return cropped
-
-
-def drop_footprint_bottom(
-    width: int, height: int, blocked: list[bool]
-) -> tuple[int, list[bool]]:
-    """Remove the bottom footprint row. The new base is the row that was above it."""
-    width = max(1, int(width))
-    height = max(1, int(height))
-    if height <= 1:
-        return height, list(blocked)
-    new_height = height - 1
-    expected = width * height
-    mask = [bool(cell) for cell in blocked] if len(blocked) == expected else default_blocked(width, height, BLOCK_BASE)
-    return new_height, mask[: width * new_height]
-
-
 def picture_tiles(
     frames: list[Image.Image], picture_width: float, picture_height: float, fit: str
 ) -> tuple[float, float]:

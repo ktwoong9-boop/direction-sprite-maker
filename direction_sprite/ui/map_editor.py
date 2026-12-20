@@ -1128,6 +1128,8 @@ class MapEditor(QWidget):
             blocked=list(saved.blocked or []),
             picture_width=saved.picture_width,
             picture_height=saved.picture_height,
+            picture_offset_x=saved.picture_offset_x,
+            picture_offset_y=saved.picture_offset_y,
         )
         self.canvas.set_map(game_map)
         self._fill_prop_icons(prop_id)

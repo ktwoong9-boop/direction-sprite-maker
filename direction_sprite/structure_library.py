@@ -41,6 +41,8 @@ class SavedStructure:
     blocked: list[bool] | None = None
     picture_width: float = 0.0
     picture_height: float = 0.0
+    picture_offset_x: float = 0.0
+    picture_offset_y: float = 0.0
     target_width: float = 0.0
     target_height: float = 0.0
     fit: str = FIT_CONTAIN
@@ -90,6 +92,8 @@ def save_structure(
     target_width: float,
     target_height: float,
     fit: str = FIT_CONTAIN,
+    picture_offset_x: float = 0.0,
+    picture_offset_y: float = 0.0,
 ) -> Path:
     """Save trimmed frames and the size they take on the map, in tiles."""
     display_name = name.strip()
@@ -129,6 +133,8 @@ def save_structure(
         "camera": camera or "side",
         "picture_width": picture_width,
         "picture_height": picture_height,
+        "picture_offset_x": round(float(picture_offset_x), 3),
+        "picture_offset_y": round(float(picture_offset_y), 3),
         "target_width": clamp_picture(target_width),
         "target_height": clamp_picture(target_height),
         "fit": fit,
@@ -179,6 +185,8 @@ def load_saved_structure(name: str) -> SavedStructure:
         blocked=resolve_blocked(width_tiles, height_tiles, block_mode, blocked),
         picture_width=picture_width,
         picture_height=picture_height,
+        picture_offset_x=float(data.get("picture_offset_x") or 0),
+        picture_offset_y=float(data.get("picture_offset_y") or 0),
         target_width=float(data.get("target_width") or picture_width),
         target_height=float(data.get("target_height") or picture_height),
         fit=str(data.get("fit") or FIT_CONTAIN),

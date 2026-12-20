@@ -39,9 +39,6 @@ from direction_sprite.structure import (
     default_blocked,
     list_structures,
     mode_for_mask,
-    bottom_empty_pixels,
-    crop_frames_bottom,
-    drop_footprint_bottom,
     picture_tiles,
     remap_blocked,
     resolve_blocked,
@@ -112,7 +109,6 @@ class StructurePanel(QWidget):
         self.save_button.setEnabled(not busy and bool(self._frames))
         self.reset_button.setEnabled(not busy)
         self.correct_button.setEnabled(not busy and len(self._frames) > 1)
-        self._sync_crop_controls(not busy)
 
     def show_result(
         self,
@@ -132,9 +128,9 @@ class StructurePanel(QWidget):
         self._pixmaps = [_pixmap(image) for image in self._frames]
         self._settings = settings
         self._frame_index = 0
+        self.preview.set_offset(0.0, 0.0)
         self.save_button.setEnabled(bool(frames))
         self.correct_button.setEnabled(len(self._frames) > 1)
-        self._sync_crop_controls(True)
         if not self.save_name.text().strip():
             self.save_name.setText(settings.subject[:40])
         self._picture_linked = False
@@ -369,30 +365,10 @@ class StructurePanel(QWidget):
         )
         self.correct_button.clicked.connect(self._correct_shake)
         layout.addWidget(self.correct_button)
-        crop_hint = QLabel("아래에 빈 공간이나 남는 바닥 칸이 있으면 아래부터 자를 수 있습니다. 생성 결과는 그대로 두고, 필요할 때만 자릅니다.")
-        crop_hint.setObjectName("hint")
-        crop_hint.setWordWrap(True)
-        layout.addWidget(crop_hint)
-        crop_row = QHBoxLayout()
-        self.crop_spin = QSpinBox()
-        self.crop_spin.setRange(0, 0)
-        self.crop_spin.setSuffix(" px")
-        self.crop_spin.setToolTip("아래에서 잘라 낼 픽셀 수입니다.")
-        self.crop_empty_button = QPushButton("빈 공간 맞추기")
-        self.crop_empty_button.setToolTip("모든 장면에서 아래쪽 투명한 줄 수를 칸에 넣습니다.")
-        self.crop_empty_button.clicked.connect(self._fill_bottom_empty)
-        self.crop_button = QPushButton("아래 자르기")
-        self.crop_button.setToolTip("그림 아래를 지정한 만큼 자릅니다. 장면이 여러 장이면 같은 높이로 자릅니다.")
-        self.crop_button.clicked.connect(self._crop_bottom)
-        crop_row.addWidget(self.crop_spin)
-        crop_row.addWidget(self.crop_empty_button)
-        crop_row.addWidget(self.crop_button)
-        layout.addLayout(crop_row)
-        self.crop_foot_button = QPushButton("아래 바닥 칸 줄이기")
-        self.crop_foot_button.setToolTip("바닥 칸의 맨 아래 줄을 지웁니다. 위에 남은 칸의 통과 설정은 그대로입니다.")
-        self.crop_foot_button.clicked.connect(self._crop_footprint_bottom)
-        layout.addWidget(self.crop_foot_button)
-        self._sync_crop_controls(True)
+        place_hint = QLabel("미리보기에서 노란 바닥선을 위아래로 끌거나, 그림을 눌러 옮기면 바닥과의 위치를 맞출 수 있습니다. 그림 크기는 그대로입니다.")
+        place_hint.setObjectName("hint")
+        place_hint.setWordWrap(True)
+        layout.addWidget(place_hint)
         recent_row = QHBoxLayout()
         self.recent_combo = QComboBox()
         self.recent_button = QPushButton("최근 구조물 열기")
@@ -475,7 +451,7 @@ class StructurePanel(QWidget):
         self.block_grid.set_mask(1, 2, default_blocked(1, 2, "base"))
         self.save_button.setEnabled(False)
         self.correct_button.setEnabled(False)
-        self._sync_crop_controls(True)
+        self.preview.set_offset(0.0, 0.0)
         self.preview.set_frame(None)
         self.status_label.setText("새 구조물을 만들 준비가 되었습니다. 이름과 칸 수를 정한 뒤 생성하세요.")
         self._refresh_size()
@@ -484,6 +460,8 @@ class StructurePanel(QWidget):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         self.preview = StructurePreview()
+        self.preview.set_interactive(True)
+        self.preview.offset_changed.connect(self._on_picture_offset)
         layout.addWidget(self.preview, 1)
         self.status_label = QLabel("투명 배경의 구조물을 칸 수와 장면 수로 만듭니다.")
         self.status_label.setWordWrap(True)
@@ -521,8 +499,6 @@ class StructurePanel(QWidget):
                 spin.setValue(value)
                 spin.blockSignals(False)
         self._refresh_size()
-        if hasattr(self, "crop_foot_button"):
-            self._sync_crop_controls(self.generate_button.isEnabled())
 
     def _on_picture_edited(self) -> None:
         self._picture_linked = False
@@ -600,6 +576,7 @@ class StructurePanel(QWidget):
             f"보관함 '{saved.name}' 을 열었습니다. 그림 크기와 통과 칸을 고친 뒤 다시 저장할 수 있습니다.",
             legacy=not saved.trimmed,
         )
+        self.preview.set_offset(saved.picture_offset_x, saved.picture_offset_y)
 
     def _delete_saved(self) -> None:
         name = str(self.library_combo.currentData() or "")
@@ -617,62 +594,12 @@ class StructurePanel(QWidget):
         self.append_log(f"구조물 삭제: {name}")
         self.status_label.setText(f"'{name}' 을 삭제했습니다. 이미 맵에 놓인 복사본은 그대로입니다.")
 
-    def _sync_crop_controls(self, enabled: bool) -> None:
-        has_frames = bool(self._frames)
-        max_cut = 0
-        if has_frames:
-            max_cut = max(0, min(frame.height for frame in self._frames) - 1)
-        self.crop_spin.setRange(0, max_cut)
-        if self.crop_spin.value() > max_cut:
-            self.crop_spin.setValue(max_cut)
-        can_crop = enabled and has_frames and max_cut > 0
-        self.crop_spin.setEnabled(can_crop)
-        self.crop_empty_button.setEnabled(can_crop)
-        self.crop_button.setEnabled(can_crop)
-        self.crop_foot_button.setEnabled(enabled and self.height_spin.value() > 1)
-
-    def _fill_bottom_empty(self) -> None:
+    def _on_picture_offset(self, offset_x: float, offset_y: float) -> None:
         if not self._frames:
             return
-        empty = bottom_empty_pixels(self._frames)
-        self.crop_spin.setValue(min(empty, self.crop_spin.maximum()))
-        if empty <= 0:
-            self.status_label.setText("아래쪽에 완전히 빈 줄은 없습니다. 필요하면 픽셀 수를 직접 넣고 자르세요.")
-        else:
-            self.status_label.setText(f"아래쪽 빈 공간 {empty}픽셀입니다. 「아래 자르기」를 누르면 잘립니다.")
-
-    def _crop_bottom(self) -> None:
-        if not self._frames:
-            return
-        pixels = self.crop_spin.value()
-        if pixels <= 0:
-            QMessageBox.information(self, "아래 자르기", "자를 픽셀 수를 넣거나 「빈 공간 맞추기」를 누르세요.")
-            return
-        self._frames = crop_frames_bottom(self._frames, pixels)
-        self._pixmaps = [_pixmap(image) for image in self._frames]
-        self._frame_index = 0
-        self._picture_linked = False
-        self._sync_crop_controls(True)
-        self._refresh_size()
-        self._show_frame()
-        self.save_button.setEnabled(True)
-        self.status_label.setText(f"아래 {pixels}픽셀을 잘랐습니다. 저장하면 보관함에 남습니다.")
-        self.append_log(f"구조물 아래 자르기: {pixels}px")
-
-    def _crop_footprint_bottom(self) -> None:
-        width, height = self.block_grid.size_tiles()
-        if height <= 1:
-            QMessageBox.information(self, "아래 바닥 칸", "바닥 칸은 최소 1줄입니다.")
-            return
-        new_height, mask = drop_footprint_bottom(width, height, self.block_grid.mask())
-        self.height_spin.blockSignals(True)
-        self.height_spin.setValue(new_height)
-        self.height_spin.blockSignals(False)
-        self.block_grid.set_mask(width, new_height, mask)
-        self._sync_crop_controls(True)
-        self._refresh_size()
-        self.status_label.setText(f"아래 바닥 칸을 줄였습니다. 지금 바닥 {width}×{new_height}칸입니다.")
-        self.append_log(f"구조물 아래 바닥 칸 줄이기: {width}×{new_height}")
+        self.status_label.setText(
+            f"그림 위치 가로 {offset_x:.2f}칸 · 세로 {offset_y:.2f}칸. 저장하면 맵에도 같이 놓입니다."
+        )
 
     def _correct_shake(self) -> None:
         if len(self._frames) < 2:
@@ -716,6 +643,8 @@ class StructurePanel(QWidget):
                 target_width=settings.picture_width,
                 target_height=settings.picture_height,
                 fit=settings.fit,
+                picture_offset_x=self.preview.offset()[0],
+                picture_offset_y=self.preview.offset()[1],
             )
         except ValueError as exc:
             QMessageBox.warning(self, "구조물 저장", str(exc))

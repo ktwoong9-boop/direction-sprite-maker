@@ -46,6 +46,8 @@ class PropSet:
     blocked: list[bool] = field(default_factory=list)
     picture_width: float = 0.0
     picture_height: float = 0.0
+    picture_offset_x: float = 0.0
+    picture_offset_y: float = 0.0
 
     def mask(self) -> list[bool]:
         return resolve_blocked(self.width_tiles, self.height_tiles, self.block_mode, self.blocked)
@@ -155,6 +157,8 @@ class GameMap:
         blocked: list[bool] | None = None,
         picture_width: float = 0.0,
         picture_height: float = 0.0,
+        picture_offset_x: float = 0.0,
+        picture_offset_y: float = 0.0,
     ) -> int:
         """Return the 1-based prop id.
 
@@ -172,6 +176,8 @@ class GameMap:
                     prop.fps = min(8, max(2, int(fps)))
                     prop.picture_width = max(0.0, float(picture_width))
                     prop.picture_height = max(0.0, float(picture_height))
+                    prop.picture_offset_x = float(picture_offset_x)
+                    prop.picture_offset_y = float(picture_offset_y)
                     return index + 1
         width = max(1, int(width_tiles))
         height = max(1, int(height_tiles))
@@ -189,6 +195,8 @@ class GameMap:
                 mask,
                 max(0.0, float(picture_width)),
                 max(0.0, float(picture_height)),
+                float(picture_offset_x),
+                float(picture_offset_y),
             )
         )
         return len(self.props)
@@ -414,10 +422,10 @@ class GameMap:
         return [(left + dx, top + dy) for dy in range(height) for dx in range(width)]
 
     def picture_rect(self, anchor_x: int, anchor_y: int, prop: PropSet) -> tuple[float, float, float, float]:
-        """Left, top, width, height in tiles. The picture stands on the footprint's bottom edge."""
+        """Left, top, width, height in tiles. Offset 0 stands the picture on the footprint bottom."""
         left = anchor_x - (prop.width_tiles - 1) // 2
-        center_x = left + prop.width_tiles / 2
-        bottom = anchor_y + 1
+        center_x = left + prop.width_tiles / 2 + float(prop.picture_offset_x)
+        bottom = anchor_y + 1 + float(prop.picture_offset_y)
         picture_w, picture_h = prop.picture_size()
         return center_x - picture_w / 2, bottom - picture_h, picture_w, picture_h
 
@@ -727,6 +735,8 @@ def save_map(game_map: GameMap) -> Path:
                 "blocked": [1 if cell else 0 for cell in prop.mask()],
                 "picture_width": prop.picture_width,
                 "picture_height": prop.picture_height,
+                "picture_offset_x": prop.picture_offset_x,
+                "picture_offset_y": prop.picture_offset_y,
                 "frames": names,
             }
         )
@@ -897,6 +907,8 @@ def _read_map(folder: Path) -> GameMap:
             blocked=[bool(cell) for cell in item.get("blocked") or []] or None,
             picture_width=float(item.get("picture_width") or 0),
             picture_height=float(item.get("picture_height") or 0),
+            picture_offset_x=float(item.get("picture_offset_x") or 0),
+            picture_offset_y=float(item.get("picture_offset_y") or 0),
         )
     game_map.placements = [
         PlacedProp(int(item.get("prop") or 0), int(item.get("x") or 0), int(item.get("y") or 0))
