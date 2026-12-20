@@ -18,22 +18,32 @@ EFFECT_NONE = ""
 EFFECT_SNOW = "snow"
 EFFECT_RAIN = "rain"
 EFFECT_SUN = "sun"
+EFFECT_DARK = "dark"
+DARK_RADIUS_TILES = 4
 EFFECT_CHOICES = (
     (EFFECT_NONE, "없음"),
     (EFFECT_SNOW, "눈"),
     (EFFECT_RAIN, "비"),
     (EFFECT_SUN, "햇살"),
+    (EFFECT_DARK, "어둠"),
 )
 
 
 def normalize_effect(value: object) -> str:
     text = str(value or "").strip().lower()
-    if text in {EFFECT_SNOW, EFFECT_RAIN, EFFECT_SUN}:
+    if text in {EFFECT_SNOW, EFFECT_RAIN, EFFECT_SUN, EFFECT_DARK}:
         return text
     return EFFECT_NONE
 
 
-def paint_weather(painter: QPainter, effect: object, rect: QRectF, clock: float) -> None:
+def paint_weather(
+    painter: QPainter,
+    effect: object,
+    rect: QRectF,
+    clock: float,
+    focus: QPointF | None = None,
+    clear_radius: float | None = None,
+) -> None:
     """Draw weather inside rect. Cost depends on the view size, not the map size."""
     kind = normalize_effect(effect)
     if not kind or rect.width() <= 1 or rect.height() <= 1:
@@ -44,6 +54,10 @@ def paint_weather(painter: QPainter, effect: object, rect: QRectF, clock: float)
         _paint_snow(painter, rect, clock)
     elif kind == EFFECT_RAIN:
         _paint_rain(painter, rect, clock)
+    elif kind == EFFECT_DARK:
+        center = focus if focus is not None else rect.center()
+        radius = clear_radius if clear_radius is not None and clear_radius > 1 else min(rect.width(), rect.height()) * 0.28
+        _paint_dark(painter, rect, center, radius)
     else:
         _paint_sun(painter, rect, clock)
     painter.restore()
@@ -66,6 +80,24 @@ def _paint_snow(painter: QPainter, rect: QRectF, clock: float) -> None:
         y = rect.top() + ((index * 47) + clock * fall) % height
         size = 1.6 + (index % 3) * 0.7
         painter.drawEllipse(QPointF(x, y), size, size)
+
+
+def _paint_dark(painter: QPainter, rect: QRectF, focus: QPointF, clear_radius: float) -> None:
+    """Clear circle, then fog that thickens with distance. One gradient, view-sized."""
+    painter.setPen(Qt.PenStyle.NoPen)
+    far = 1.0
+    for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
+        far = max(far, math.hypot(corner.x() - focus.x(), corner.y() - focus.y()))
+    if clear_radius >= far:
+        return
+    edge = min(0.98, max(0.0, clear_radius / far))
+    fog = QRadialGradient(focus, far)
+    fog.setColorAt(0.0, QColor(4, 6, 12, 0))
+    fog.setColorAt(edge, QColor(4, 6, 12, 0))
+    fog.setColorAt(edge + (1.0 - edge) * 0.28, QColor(6, 8, 16, 96))
+    fog.setColorAt(edge + (1.0 - edge) * 0.62, QColor(4, 6, 14, 168))
+    fog.setColorAt(1.0, QColor(2, 3, 8, 220))
+    painter.fillRect(rect, fog)
 
 
 def _paint_rain(painter: QPainter, rect: QRectF, clock: float) -> None:

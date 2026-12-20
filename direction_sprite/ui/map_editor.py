@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 from PIL import Image
-from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap, QWheelEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -35,7 +35,7 @@ from direction_sprite.structure_library import (
 )
 from direction_sprite.ui.footprint_grid import FootprintGrid
 from direction_sprite.tileset_library import list_saved_tilesets, load_saved_tileset
-from direction_sprite.weather import EFFECT_CHOICES, normalize_effect, paint_weather
+from direction_sprite.weather import DARK_RADIUS_TILES, EFFECT_CHOICES, normalize_effect, paint_weather
 from direction_sprite.worldmap import (
     DEFAULT_HEIGHT,
     DEFAULT_WIDTH,
@@ -195,7 +195,17 @@ class MapCanvas(QWidget):
             painter.drawLine(x * size, first_y * size, x * size, (last_y + 1) * size)
         for y in range(first_y, last_y + 2):
             painter.drawLine(first_x * size, y * size, (last_x + 1) * size, y * size)
-        paint_weather(painter, game_map.effect, QRectF(event.rect()), self._clock)
+        visible = self.visibleRegion().boundingRect()
+        if visible.isEmpty():
+            visible = self.rect()
+        paint_weather(
+            painter,
+            game_map.effect,
+            QRectF(event.rect()),
+            self._clock,
+            QPointF(visible.center()),
+            float(size) * DARK_RADIUS_TILES,
+        )
         painter.setBrush(QColor("#f2c14e"))
         painter.setPen(Qt.PenStyle.NoPen)
         marker = max(6, size // 5)
@@ -797,7 +807,7 @@ class MapEditor(QWidget):
         self.effect_combo = QComboBox()
         for value, label in EFFECT_CHOICES:
             self.effect_combo.addItem(label, value)
-        self.effect_combo.setToolTip("이 맵에 눈, 비, 햇살 효과를 넣습니다. 없음이면 예전과 같습니다.")
+        self.effect_combo.setToolTip("이 맵에 눈, 비, 햇살, 어둠 효과를 넣습니다. 없음이면 예전과 같습니다.")
         self.effect_combo.currentIndexChanged.connect(self._effect_chosen)
         self.save_button = QPushButton("맵 저장")
         self.save_button.clicked.connect(self._save)
