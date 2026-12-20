@@ -68,6 +68,7 @@ NPC_APPROACH_STOP = 1.15
 NPC_FLEE_RADIUS = 4.5
 NPC_TALK_RADIUS = 1.6
 CHAT_LIMIT = 60
+SAY_SECONDS = 5.0
 NPC_CYCLE_RATIO = 0.55
 PLAYER_RADIUS = 0.30
 NPC_RADIUS = 0.34
@@ -197,6 +198,7 @@ class GameCanvas(QWidget):
         self._chat_text = ""
         self._chat_preedit = ""
         self._say_text = ""
+        self._say_until = 0.0
         self._baked: dict[str, _MapCache] = {}
         self._loaded: dict[str, GameMap] = {}
         self._preload_queue: list[str] = []
@@ -758,6 +760,7 @@ class GameCanvas(QWidget):
         now = time.perf_counter()
         dt = min(0.05, now - self._last)
         self._last = now
+        self._expire_say(now)
         if self._talk is not None:
             self._prop_time += dt
             self._update_talk_hint()
@@ -1091,6 +1094,8 @@ class GameCanvas(QWidget):
         self._chat_open = True
         self._chat_text = ""
         self._chat_preedit = ""
+        self._say_text = ""
+        self._say_until = 0.0
         self._held.clear()
         self._moving = False
         self._running = False
@@ -1102,6 +1107,7 @@ class GameCanvas(QWidget):
     def _close_chat(self, *, keep_say: bool) -> None:
         if not keep_say:
             self._say_text = ""
+            self._say_until = 0.0
         self._chat_open = False
         self._chat_text = ""
         self._chat_preedit = ""
@@ -1115,6 +1121,7 @@ class GameCanvas(QWidget):
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             text = (self._chat_text + self._chat_preedit).strip()
             self._say_text = text[:CHAT_LIMIT]
+            self._say_until = time.perf_counter() + SAY_SECONDS if self._say_text else 0.0
             self._close_chat(keep_say=True)
             self.update()
             return
@@ -1137,10 +1144,17 @@ class GameCanvas(QWidget):
             return
         self._chat_text += text[:room]
 
+    def _expire_say(self, now: float) -> None:
+        if self._say_text and now >= self._say_until:
+            self._say_text = ""
+            self._say_until = 0.0
+
     def _say_display(self) -> str:
         if self._chat_open:
             shown = self._chat_text + self._chat_preedit
             return shown + "▌"
+        if self._say_text and time.perf_counter() >= self._say_until:
+            return ""
         return self._say_text
 
     def _paint_say(self, painter: QPainter) -> None:
